@@ -45,7 +45,9 @@ Following the **Daily effective decisions** definition:
 
 ## Features
 
-- **Decisions + Decision Tokens (Thought Density)**: Tracks both daily decision counts and **full untruncated decision tokens** (with an optional `≤500 tok/msg` anti-paste cap) so substantive engineering specs are distinguished from brief `"ok"` / `"1"` confirmations.
+- **Human Decode & Human Prefill (Prefill : Decode Profile)**:
+  - **Human Decode (Decision Tokens)**: full untruncated tokens of every decision you write (with an optional `≤500 tok/msg` anti-paste cap), distinguishing deep specs from brief `"ok"` / `"1"` confirmations.
+  - **Human Prefill (Agent Reply Tokens)**: visible agent output read before each reply, **attributed strictly to the date/time you read & replied** (e.g., an agent reply sent Monday and answered Wednesday counts on Wednesday). Includes a dedicated **Prefill : Decode** comparison card across all 4 agents.
 - **Bar, Line & Smoothed Trend Charts**: Switch seamlessly between **Stacked Bar**, **Daily Line**, and **7-day Smoothed Monotone Spline** charts (in both `Decision Split` and `By Agent` modes) — and export any view as a **1600×2000 (4:5) PNG** card.
 - **Behavioral Insights Panel**:
   - **Decision Depth & Outcome Density**: Pareto split across Micro (`≤10 tok`), Short (`11–40`), Substantive (`41–150`), and Deep (`>150 tok`), plus median/mean tokens when you go against vs. agree with the agent.

@@ -281,7 +281,16 @@ def _parse_claude_file(f):
     sid = os.path.basename(f).replace(".jsonl", "")
     out = []
     last_assistant = ""
+    pending_prefill = []
     askq_prompts = {}
+
+    def consume_prefill(extra=""):
+        nonlocal pending_prefill
+        parts = list(pending_prefill)
+        if extra and (not parts or parts[-1] != extra):
+            parts.append(extra)
+        pending_prefill = []
+        return estimate_tokens("\n".join(parts)) if parts else 0
 
     for o in rows:
         t = o.get("type")
@@ -293,7 +302,11 @@ def _parse_claude_file(f):
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "text" and b.get("text"):
-                        parts.append(b["text"])
+                        txt_b = b["text"].strip()
+                        if txt_b:
+                            parts.append(txt_b)
+                            if not pending_prefill or pending_prefill[-1] != txt_b:
+                                pending_prefill.append(txt_b)
                     elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                         tid = b.get("id")
                         qs = (b.get("input") or {}).get("questions") or []
@@ -301,10 +314,17 @@ def _parse_claude_file(f):
                             f"Q: {q.get('question','')} | Options: {[opt.get('label','') for opt in (q.get('options') or [])]}"
                             for q in qs
                         ]
+                        q_txt = "\n".join(ql).strip()
                         if tid:
-                            askq_prompts[tid] = "\n".join(ql)
+                            askq_prompts[tid] = q_txt
+                        if q_txt and (not pending_prefill or pending_prefill[-1] != q_txt):
+                            pending_prefill.append(q_txt)
             elif isinstance(c, str):
-                parts.append(c)
+                txt_b = c.strip()
+                if txt_b:
+                    parts.append(txt_b)
+                    if not pending_prefill or pending_prefill[-1] != txt_b:
+                        pending_prefill.append(txt_b)
             j = "\n".join(parts).strip()
             if j:
                 last_assistant = j
@@ -326,6 +346,7 @@ def _parse_claude_file(f):
                         tid = b.get("tool_use_id") or (day, ts_local[:16], norm_hash(tc))
                         prev_ctx = (askq_prompts.get(b.get("tool_use_id"), "") + "\n---\n" + last_assistant).strip()
                         toks, chs = token_metrics(tc, "popup_answer")
+                        pf_toks = consume_prefill()
                         out.append(("popup", tid, None, {
                             "agent": "Claude Code",
                             "session_id": sid,
@@ -336,6 +357,7 @@ def _parse_claude_file(f):
                             "user_input": tc[:700],
                             "tokens": toks,
                             "chars": chs,
+                            "prefill_tokens": pf_toks,
                         }))
             raw_txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
         elif isinstance(c, str):
@@ -367,6 +389,7 @@ def _parse_claude_file(f):
 
         kind = "goal" if is_goal else "message"
         toks, chs = token_metrics(cleaned, kind)
+        pf_toks = consume_prefill()
         out.append(("msg", None, uid, {
             "agent": "Claude Code",
             "session_id": sid,
@@ -377,6 +400,7 @@ def _parse_claude_file(f):
             "user_input": cleaned[:700],
             "tokens": toks,
             "chars": chs,
+            "prefill_tokens": pf_toks,
         }))
 
     res = (sid, out)
@@ -454,6 +478,7 @@ def collect_claude_code():
                         "user_input": disp[:700],
                         "tokens": toks,
                         "chars": chs,
+                        "prefill_tokens": 0,
                     })
         except Exception:
             pass
@@ -506,6 +531,7 @@ def collect_codex():
                         (tid,),
                     ).fetchall()
                     last_agent = ""
+                    pending_pf = []
                     for itype, cms, ij in rows:
                         try:
                             obj = json.loads(ij)
@@ -517,6 +543,8 @@ def collect_codex():
                                 txt = "\n".join(b.get("text", "") for b in obj["content"] if isinstance(b, dict))
                             if txt and txt.strip():
                                 last_agent = txt.strip()
+                                if not pending_pf or pending_pf[-1] != last_agent:
+                                    pending_pf.append(last_agent)
                         elif itype == "userMessage":
                             parts = [b.get("text", "") for b in (obj.get("content") or []) if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
                             txt = BROWSER_CTX_RE.sub("", "\n".join(parts)).strip()
@@ -532,6 +560,14 @@ def collect_codex():
                             seen_keys.add(hk)
                             kind = "popup_answer" if is_popup else "message"
                             toks, chs = token_metrics(txt, kind)
+                            if is_popup:
+                                q_m = re.findall(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)"', txt)
+                                for q_s in q_m:
+                                    q_clean = q_s.replace('\\"', '"').strip()
+                                    if q_clean and (not pending_pf or pending_pf[-1] != q_clean):
+                                        pending_pf.append(q_clean)
+                            pf_toks = estimate_tokens("\n".join(pending_pf)) if pending_pf else 0
+                            pending_pf = []
                             db_recs.append({
                                 "agent": "Codex",
                                 "session_id": tid,
@@ -542,6 +578,7 @@ def collect_codex():
                                 "user_input": txt[:700],
                                 "tokens": toks,
                                 "chars": chs,
+                                "prefill_tokens": pf_toks,
                             })
                 con_s.close()
                 con_h.close()
@@ -558,6 +595,7 @@ def collect_codex():
         if tid in th_tids or tid in excluded_tids:
             continue
         last_agent = ""
+        pending_pf = []
         try:
             with open(f, errors="replace") as fh:
                 for line in fh:
@@ -574,6 +612,8 @@ def collect_codex():
                         pt = p.get("type")
                         if pt == "agent_message" and p.get("message"):
                             last_agent = str(p["message"]).strip()
+                            if last_agent and (not pending_pf or pending_pf[-1] != last_agent):
+                                pending_pf.append(last_agent)
                         elif pt == "user_message" and p.get("message"):
                             txt = BROWSER_CTX_RE.sub("", str(p["message"])).strip()
                             if not txt or txt.startswith("<heartbeat>"):
@@ -587,6 +627,8 @@ def collect_codex():
                             seen_keys.add(hk)
                             kind = "popup_answer" if txt.startswith("<send_user_message_question_reply>") else "message"
                             toks, chs = token_metrics(txt, kind)
+                            pf_toks = estimate_tokens("\n".join(pending_pf)) if pending_pf else 0
+                            pending_pf = []
                             records.append({
                                 "agent": "Codex",
                                 "session_id": tid,
@@ -597,6 +639,7 @@ def collect_codex():
                                 "user_input": txt[:700],
                                 "tokens": toks,
                                 "chars": chs,
+                                "prefill_tokens": pf_toks,
                             })
         except Exception:
             continue
@@ -626,6 +669,7 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
 
     last_assistant = ""
     pending_askq = None
+    pending_pf = []
 
     for o in steps:
         t = o.get("type")
@@ -633,6 +677,8 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
             resp = o.get("response") or o.get("content") or ""
             if isinstance(resp, str) and resp.strip():
                 last_assistant = resp.strip()
+                if not pending_pf or pending_pf[-1] != last_assistant:
+                    pending_pf.append(last_assistant)
             for tc in o.get("tool_calls") or []:
                 name = tc.get("name")
                 args = tc.get("args") or tc.get("arguments") or {}
@@ -642,7 +688,10 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
                     except Exception:
                         args = {}
                 if name == "notify_user" and args.get("Message"):
-                    last_assistant = str(args["Message"]).strip()
+                    msg_txt = str(args["Message"]).strip()
+                    last_assistant = msg_txt
+                    if msg_txt and (not pending_pf or pending_pf[-1] != msg_txt):
+                        pending_pf.append(msg_txt)
                 elif name == "ask_question":
                     qs = args.get("questions") or []
                     if isinstance(qs, str):
@@ -654,6 +703,8 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
                         f"Q: {q.get('question','')} | Options: {q.get('options',[])}"
                         for q in qs if isinstance(q, dict)
                     )
+                    if pending_askq and (not pending_pf or pending_pf[-1] != pending_askq):
+                        pending_pf.append(pending_askq)
         elif t == "GENERIC" and pending_askq:
             content = str(o.get("content") or "")
             if re.search(r"\nA1:\s*", content):
@@ -661,6 +712,8 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
                 day, ts_local = iso_to_local(o.get("created_at"))
                 if day:
                     toks, chs = token_metrics(ans, "popup_answer")
+                    pf_toks = estimate_tokens("\n".join(pending_pf)) if pending_pf else 0
+                    pending_pf = []
                     out.append(("popup", (day, ts_local[:16], norm_hash(ans)), {
                         "agent": agent_name,
                         "session_id": cid,
@@ -671,6 +724,7 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
                         "user_input": ans[:700],
                         "tokens": toks,
                         "chars": chs,
+                        "prefill_tokens": pf_toks,
                     }))
                 pending_askq = None
         elif t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
@@ -678,13 +732,15 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
             raw = str(o.get("content") or "")
             m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.DOTALL)
             txt = re.sub(r"^\s*<USER_REQUEST>\s*", "", (m.group(1) if m else raw)).strip()
-            if not txt or txt.startswith(("Continue work from the prior Orca session", "The saved chat history below provides context")):
+            if not txt or txt.startswith(("Continue work from the prior Orca session", "The saved chat history below provides context", "Orca restarted. Resume ")):
                 continue
             day, ts_local = iso_to_local(o.get("created_at"))
             if not day:
                 continue
             kind = "goal" if txt.startswith("/goal") else default_kind
             toks, chs = token_metrics(txt, kind)
+            pf_toks = estimate_tokens("\n".join(pending_pf)) if pending_pf else 0
+            pending_pf = []
             out.append(("msg", (ts_local[:19], norm_hash(txt)), {
                 "agent": agent_name,
                 "session_id": cid,
@@ -695,6 +751,7 @@ def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
                 "user_input": txt[:700],
                 "tokens": toks,
                 "chars": chs,
+                "prefill_tokens": pf_toks,
             }))
 
     _FILE_CACHE[cache_key] = (sig, out)
@@ -753,6 +810,7 @@ def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
             "user_input": clean[:700],
             "tokens": toks,
             "chars": chs,
+            "prefill_tokens": 0,
         })
     return out
 
@@ -818,6 +876,7 @@ def collect_orca():
                     (sid,),
                 ).fetchall()
                 last_assistant = ""
+                pending_pf = []
                 for kind, role, pj in rows:
                     try:
                         p = json.loads(pj)
@@ -829,13 +888,19 @@ def collect_orca():
                         txt = "\n".join(b.get("text", "") for b in (body.get("blocks") or []) if isinstance(b, dict) and b.get("type") == "text").strip()
                         if txt:
                             last_assistant = txt
+                            if not pending_pf or pending_pf[-1] != txt:
+                                pending_pf.append(txt)
+                    elif kind == "question":
+                        q_txt = json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else str(body)
+                        if q_txt and len(q_txt) < 4000 and (not pending_pf or pending_pf[-1] != q_txt):
+                            pending_pf.append(q_txt)
                     elif kind == "message" and role == "user":
                         if iid and iid in seen_item_ids:
                             continue
                         if iid:
                             seen_item_ids.add(iid)
                         txt = "\n".join(b.get("text", "") for b in (body.get("blocks") or []) if isinstance(b, dict) and b.get("type") == "text").strip()
-                        if not txt or txt.startswith(("Continue work from the prior Orca session", "The saved chat history below provides context")):
+                        if not txt or txt.startswith(("Continue work from the prior Orca session", "The saved chat history below provides context", "Orca restarted. Resume ")):
                             continue
                         obs = p.get("observedAt")
                         if not obs and iid and iid.startswith("orca:"):
@@ -851,6 +916,8 @@ def collect_orca():
                             continue
                         seen_keys.add(hk)
                         toks, chs = token_metrics(txt, "message")
+                        pf_toks = estimate_tokens("\n".join(pending_pf)) if pending_pf else 0
+                        pending_pf = []
                         records.append({
                             "agent": "Orca",
                             "session_id": sid,
@@ -861,6 +928,7 @@ def collect_orca():
                             "user_input": txt[:700],
                             "tokens": toks,
                             "chars": chs,
+                            "prefill_tokens": pf_toks,
                         })
             con.close()
         except Exception:
@@ -916,10 +984,11 @@ def refresh_records():
         dh = (r["agent"], r["date"], norm_hash(r["user_input"]))
         prev = existing.get(k) or existing_day_hash.get(dh)
         if prev is not None:
-            # Backfill exact untruncated token/char counts onto pre-existing records without altering labels
-            if prev.get("tokens") is None or prev.get("chars") is None:
+            # Backfill exact untruncated decode & prefill token counts without altering labels
+            if prev.get("tokens") is None or prev.get("chars") is None or prev.get("prefill_tokens") is None:
                 prev["tokens"] = r["tokens"]
                 prev["chars"] = r["chars"]
+                prev["prefill_tokens"] = r.get("prefill_tokens", 0)
                 updated += 1
             continue
         max_id += 1
@@ -935,6 +1004,9 @@ def refresh_records():
             toks, chs = token_metrics(r.get("user_input", ""), r.get("input_kind", "message"))
             r["tokens"] = toks
             r["chars"] = chs
+            updated += 1
+        if r.get("prefill_tokens") is None:
+            r["prefill_tokens"] = estimate_tokens(r.get("prev_reply", ""))
             updated += 1
 
     all_recs = sorted(existing.values(), key=lambda x: (x["timestamp"], x["agent"], x.get("id", 0)))
