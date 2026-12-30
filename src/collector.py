@@ -2,8 +2,9 @@
 """
 Local-only incremental collector for Agent Decisions HUD.
 Reads local session transcripts for Claude Code, Codex, Antigravity, and Orca,
-deduplicates entries, filters out automated/subagent traffic, and classifies each
-human input into: no_rec | went_against | agreed | skip.
+deduplicates entries, filters out automated/subagent traffic, computes full-text
+decision token counts, and classifies each human input into:
+  no_rec | went_against | agreed | skip.
 100% local: no network calls, no external dependencies.
 """
 import glob
@@ -25,6 +26,11 @@ SYS_REM_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 LOCAL_CMD_RE = re.compile(r"<local-command-[a-z-]+>.*?</local-command-[a-z-]+>", re.DOTALL)
 TASK_NOTIF_RE = re.compile(r"<task-notification>.*?</task-notification>", re.DOTALL)
 BROWSER_CTX_RE = re.compile(r"<in-app-browser-context[^>]*>.*?</in-app-browser-context>", re.DOTALL)
+
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
+WORD_RE = re.compile(r"[A-Za-z]+")
+NUM_RE = re.compile(r"[0-9]+")
+PUNCT_RE = re.compile(r"[^\sA-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
 
 AUTO_TAG_PREFIXES = (
     "<command-name>",
@@ -78,6 +84,82 @@ AGAINST_PAT = re.compile(
     r"\b(instead|don't|do not|reject|no,|nope|rather|option [b2c3d4]|not that|override|disagree)\b)",
     re.IGNORECASE,
 )
+
+# In-memory mtime/size cache for expensive JSONL transcript parsing
+_FILE_CACHE = {}
+
+
+def extract_token_text(raw_text, input_kind="message"):
+    """Extract only the human-authored decision content (stripping popup tool wrapper boilerplate)."""
+    t = (raw_text or "").strip()
+    if not t:
+        return ""
+    if input_kind != "popup_answer":
+        return t
+
+    # Codex popup JSON wrapper
+    if "<send_user_message_question_reply>" in t:
+        m = re.search(r"<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>", t, re.DOTALL)
+        inner = (m.group(1) if m else t).strip()
+        try:
+            arr = json.loads(inner)
+            if isinstance(arr, list):
+                ans = [str(x.get("answer", "")).strip() for x in arr if isinstance(x, dict) and x.get("answer")]
+                if ans:
+                    return "\n".join(ans)
+        except Exception:
+            ans = re.findall(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', inner)
+            if ans:
+                return "\n".join(ans)
+
+    # Claude Code AskUserQuestion wrapper: 'Your questions have been answered: "Q"="A". You can now continue...'
+    if any(p in t for p in ("Your questions have been answered:", "User has answered your questions:", "The user answered:")):
+        answers = re.findall(r'="((?:[^"\\]|\\.)*)"', t)
+        notes = re.findall(r'user notes:\s*([^\n]+)', t, re.IGNORECASE)
+        parts = [a.replace('\\"', '"').strip() for a in answers if a.strip()]
+        parts.extend(n.strip() for n in notes if n.strip())
+        if parts:
+            return "\n".join(parts)
+        cleaned = re.sub(r"^(Your questions have been answered|User has answered your questions|The user answered)\s*:\s*", "", t)
+        cleaned = re.sub(r"\.\s*You can now continue with these answers in mind\.?$", "", cleaned).strip()
+        return cleaned
+
+    # Antigravity / Orca popup format: 'A1: (Recommended) ...'
+    if re.match(r"^A\d+:\s*", t):
+        lines = []
+        for ln in t.splitlines():
+            ln = re.sub(r"^A\d+:\s*", "", ln).strip()
+            ln = re.sub(r"^\(Recommended\)\s*", "", ln, flags=re.IGNORECASE).strip()
+            if ln:
+                lines.append(ln)
+        if lines:
+            return "\n".join(lines)
+
+    return t
+
+
+def estimate_tokens(text):
+    """Zero-dependency bilingual (CJK + English + code) BPE token estimator.
+    Calibrated to modern tokenizers (Claude / GPT o200k / Gemini):
+    - CJK characters: ~1.0 token/char
+    - ASCII words: 1 token for <=5 chars, ceil(len/4) for longer words
+    - Numbers: ceil(len/3) tokens
+    - Punctuation/symbols: ~0.8 token each; newlines: 0.5 token each
+    """
+    t = (text or "").strip()
+    if not t:
+        return 0
+    cjk = len(CJK_RE.findall(t))
+    words = sum(1 if len(w) <= 5 else (len(w) + 3) // 4 for w in WORD_RE.findall(t))
+    nums = sum((len(n) + 2) // 3 for n in NUM_RE.findall(t))
+    punct = len(PUNCT_RE.findall(t)) * 0.8
+    nls = t.count("\n") * 0.5
+    return max(1, int(round(cjk + words + nums + punct + nls)))
+
+
+def token_metrics(raw_text, input_kind="message"):
+    tt = extract_token_text(raw_text, input_kind)
+    return estimate_tokens(tt), len(tt)
 
 
 def norm_hash(text):
@@ -157,6 +239,151 @@ def classify_decision(prev_reply, user_input, input_kind):
     return "no_rec"
 
 
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        wal = path + "-wal"
+        if os.path.exists(wal):
+            wst = os.stat(wal)
+            return (st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size)
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
+def _parse_claude_file(f):
+    sig = _file_sig(f)
+    cache_key = ("cc", f)
+    cached = _FILE_CACHE.get(cache_key)
+    if cached and cached[0] == sig:
+        return cached[1]
+
+    ep = None
+    rows = []
+    try:
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if ep is None and o.get("entrypoint"):
+                    ep = o["entrypoint"]
+                rows.append(o)
+    except Exception:
+        return (None, [])
+
+    if ep == "sdk-cli":
+        res = (None, [])
+        _FILE_CACHE[cache_key] = (sig, res)
+        return res
+
+    sid = os.path.basename(f).replace(".jsonl", "")
+    out = []
+    last_assistant = ""
+    askq_prompts = {}
+
+    for o in rows:
+        t = o.get("type")
+        if t == "assistant":
+            c = o.get("message", {}).get("content")
+            parts = []
+            if isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and b.get("text"):
+                        parts.append(b["text"])
+                    elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                        tid = b.get("id")
+                        qs = (b.get("input") or {}).get("questions") or []
+                        ql = [
+                            f"Q: {q.get('question','')} | Options: {[opt.get('label','') for opt in (q.get('options') or [])]}"
+                            for q in qs
+                        ]
+                        if tid:
+                            askq_prompts[tid] = "\n".join(ql)
+            elif isinstance(c, str):
+                parts.append(c)
+            j = "\n".join(parts).strip()
+            if j:
+                last_assistant = j
+            continue
+
+        if t != "user" or o.get("isMeta"):
+            continue
+        day, ts_local = iso_to_local(o.get("timestamp"))
+        if not day:
+            continue
+        uid = o.get("uuid")
+        c = o.get("message", {}).get("content")
+
+        if isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    tc = str(b.get("content", ""))
+                    if any(m in tc for m in ("The user answered:", "Your questions have been answered:", "User has answered your questions:")):
+                        tid = b.get("tool_use_id") or (day, ts_local[:16], norm_hash(tc))
+                        prev_ctx = (askq_prompts.get(b.get("tool_use_id"), "") + "\n---\n" + last_assistant).strip()
+                        toks, chs = token_metrics(tc, "popup_answer")
+                        out.append(("popup", tid, None, {
+                            "agent": "Claude Code",
+                            "session_id": sid,
+                            "date": day,
+                            "timestamp": ts_local,
+                            "input_kind": "popup_answer",
+                            "prev_reply": clean_snippet(prev_ctx, 1000),
+                            "user_input": tc[:700],
+                            "tokens": toks,
+                            "chars": chs,
+                        }))
+            raw_txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
+        elif isinstance(c, str):
+            raw_txt = c.strip()
+        else:
+            raw_txt = ""
+
+        if not raw_txt:
+            continue
+
+        is_goal = False
+        if "<command-name>/goal</command-name>" in raw_txt:
+            is_goal = True
+            m = re.search(r"<command-args>(.*?)</command-args>", raw_txt, re.DOTALL)
+            cleaned = f"/goal {(m.group(1).strip() if m else '')}".strip()
+        else:
+            if raw_txt.startswith(AUTO_TAG_PREFIXES):
+                continue
+            cleaned = TASK_NOTIF_RE.sub("", LOCAL_CMD_RE.sub("", SYS_REM_RE.sub("", raw_txt))).strip()
+            if not cleaned or cleaned.startswith(AUTO_TAG_PREFIXES):
+                continue
+
+        if (
+            cleaned.startswith("This session is being continued from a previous conversation")
+            or cleaned.startswith("<artifact-content-authored-by-others/>")
+            or cleaned.startswith("[Request interrupted by user")
+        ):
+            continue
+
+        kind = "goal" if is_goal else "message"
+        toks, chs = token_metrics(cleaned, kind)
+        out.append(("msg", None, uid, {
+            "agent": "Claude Code",
+            "session_id": sid,
+            "date": day,
+            "timestamp": ts_local,
+            "input_kind": kind,
+            "prev_reply": clean_snippet(last_assistant, 900),
+            "user_input": cleaned[:700],
+            "tokens": toks,
+            "chars": chs,
+        }))
+
+    res = (sid, out)
+    _FILE_CACHE[cache_key] = (sig, res)
+    return res
+
+
 def collect_claude_code():
     records = []
     seen_uuids = set()
@@ -165,126 +392,26 @@ def collect_claude_code():
     seen_sids = set()
 
     for f in sorted(glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl"))):
-        ep = None
-        rows = []
-        try:
-            with open(f, errors="replace") as fh:
-                for line in fh:
-                    try:
-                        o = json.loads(line)
-                    except Exception:
-                        continue
-                    if ep is None and o.get("entrypoint"):
-                        ep = o["entrypoint"]
-                    rows.append(o)
-        except Exception:
+        sid, items = _parse_claude_file(f)
+        if not sid:
             continue
-        if ep == "sdk-cli":
-            continue
-
-        sid = os.path.basename(f).replace(".jsonl", "")
         seen_sids.add(sid)
-        last_assistant = ""
-        askq_prompts = {}
-
-        for o in rows:
-            t = o.get("type")
-            if t == "assistant":
-                c = o.get("message", {}).get("content")
-                parts = []
-                if isinstance(c, list):
-                    for b in c:
-                        if not isinstance(b, dict):
-                            continue
-                        if b.get("type") == "text" and b.get("text"):
-                            parts.append(b["text"])
-                        elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                            tid = b.get("id")
-                            qs = (b.get("input") or {}).get("questions") or []
-                            ql = [
-                                f"Q: {q.get('question','')} | Options: {[opt.get('label','') for opt in (q.get('options') or [])]}"
-                                for q in qs
-                            ]
-                            if tid:
-                                askq_prompts[tid] = "\n".join(ql)
-                elif isinstance(c, str):
-                    parts.append(c)
-                j = "\n".join(parts).strip()
-                if j:
-                    last_assistant = j
-                continue
-
-            if t != "user" or o.get("isMeta"):
-                continue
-            day, ts_local = iso_to_local(o.get("timestamp"))
-            if not day:
-                continue
-            uid = o.get("uuid")
-            c = o.get("message", {}).get("content")
-
-            if isinstance(c, list):
-                for b in c:
-                    if isinstance(b, dict) and b.get("type") == "tool_result":
-                        tc = str(b.get("content", ""))
-                        if any(m in tc for m in ("The user answered:", "Your questions have been answered:", "User has answered your questions:")):
-                            tid = b.get("tool_use_id") or (day, ts_local[:16], norm_hash(tc))
-                            if tid not in seen_askq:
-                                seen_askq.add(tid)
-                                prev_ctx = (askq_prompts.get(b.get("tool_use_id"), "") + "\n---\n" + last_assistant).strip()
-                                records.append({
-                                    "agent": "Claude Code",
-                                    "session_id": sid,
-                                    "date": day,
-                                    "timestamp": ts_local,
-                                    "input_kind": "popup_answer",
-                                    "prev_reply": clean_snippet(prev_ctx, 1000),
-                                    "user_input": tc[:700],
-                                })
-                raw_txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
-            elif isinstance(c, str):
-                raw_txt = c.strip()
-            else:
-                raw_txt = ""
-
-            if not raw_txt:
-                continue
-
-            is_goal = False
-            if "<command-name>/goal</command-name>" in raw_txt:
-                is_goal = True
-                m = re.search(r"<command-args>(.*?)</command-args>", raw_txt, re.DOTALL)
-                cleaned = f"/goal {(m.group(1).strip() if m else '')}".strip()
-            else:
-                if raw_txt.startswith(AUTO_TAG_PREFIXES):
+        for itype, tid, uid, rec in items:
+            if itype == "popup":
+                if tid in seen_askq:
                     continue
-                cleaned = TASK_NOTIF_RE.sub("", LOCAL_CMD_RE.sub("", SYS_REM_RE.sub("", raw_txt))).strip()
-                if not cleaned or cleaned.startswith(AUTO_TAG_PREFIXES):
+                seen_askq.add(tid)
+                records.append(dict(rec))
+            else:
+                if uid and uid in seen_uuids:
                     continue
-
-            if (
-                cleaned.startswith("This session is being continued from a previous conversation")
-                or cleaned.startswith("<artifact-content-authored-by-others/>")
-                or cleaned.startswith("[Request interrupted by user")
-            ):
-                continue
-
-            if uid and uid in seen_uuids:
-                continue
-            hk = (ts_local[:19], norm_hash(cleaned))
-            if hk in seen_ts:
-                continue
-            if uid:
-                seen_uuids.add(uid)
-            seen_ts.add(hk)
-            records.append({
-                "agent": "Claude Code",
-                "session_id": sid,
-                "date": day,
-                "timestamp": ts_local,
-                "input_kind": "goal" if is_goal else "message",
-                "prev_reply": clean_snippet(last_assistant, 900),
-                "user_input": cleaned[:700],
-            })
+                hk = (rec["timestamp"][:19], norm_hash(rec["user_input"]))
+                if hk in seen_ts:
+                    continue
+                if uid:
+                    seen_uuids.add(uid)
+                seen_ts.add(hk)
+                records.append(dict(rec))
 
     # Fallback: CLI sessions pruned after 30 days still preserved in ~/.claude/history.jsonl
     hist_p = os.path.expanduser("~/.claude/history.jsonl")
@@ -315,14 +442,18 @@ def collect_claude_code():
                     if hk in seen_ts:
                         continue
                     seen_ts.add(hk)
+                    kind = "goal" if is_goal else "cli_history"
+                    toks, chs = token_metrics(disp, kind)
                     records.append({
                         "agent": "Claude Code",
                         "session_id": sid,
                         "date": day,
                         "timestamp": ts_local,
-                        "input_kind": "goal" if is_goal else "cli_history",
+                        "input_kind": kind,
                         "prev_reply": "",
                         "user_input": disp[:700],
+                        "tokens": toks,
+                        "chars": chs,
                     })
         except Exception:
             pass
@@ -339,68 +470,85 @@ def collect_codex():
     excluded_tids = set()
 
     if os.path.exists(cx_db) and os.path.exists(th_db):
-        try:
-            con_s = sqlite3.connect(f"file:{cx_db}?mode=ro", uri=True)
-            con_h = sqlite3.connect(f"file:{th_db}?mode=ro", uri=True)
+        db_sig = (_file_sig(cx_db), _file_sig(th_db))
+        cached = _FILE_CACHE.get(("codex_db",))
+        if cached and cached[0] == db_sig:
+            c_recs, c_th, c_ex = cached[1]
+            records.extend(dict(r) for r in c_recs)
+            th_tids.update(c_th)
+            excluded_tids.update(c_ex)
+            for r in c_recs:
+                seen_keys.add((r["timestamp"][:19], norm_hash(r["user_input"])))
+        else:
+            db_recs = []
+            try:
+                con_s = sqlite3.connect(f"file:{cx_db}?mode=ro", uri=True)
+                con_h = sqlite3.connect(f"file:{th_db}?mode=ro", uri=True)
 
-            keep_tids = set()
-            known_tids = set()
-            for tid, src, orig in con_s.execute("SELECT id, source, originator FROM threads"):
-                known_tids.add(tid)
-                is_sub = bool(src and src.startswith('{"subagent"'))
-                if src == "exec" or is_sub or orig in ("codex_exec", "codex_python_sdk"):
-                    excluded_tids.add(tid)
-                else:
-                    keep_tids.add(tid)
+                keep_tids = set()
+                known_tids = set()
+                for tid, src, orig in con_s.execute("SELECT id, source, originator FROM threads"):
+                    known_tids.add(tid)
+                    is_sub = bool(src and src.startswith('{"subagent"'))
+                    if src == "exec" or is_sub or orig in ("codex_exec", "codex_python_sdk"):
+                        excluded_tids.add(tid)
+                    else:
+                        keep_tids.add(tid)
 
-            for (tid,) in con_h.execute("SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"):
-                th_tids.add(tid)
-                if tid not in known_tids:
-                    keep_tids.add(tid)
+                for (tid,) in con_h.execute("SELECT DISTINCT thread_id FROM thread_items WHERE item_type='userMessage'"):
+                    th_tids.add(tid)
+                    if tid not in known_tids:
+                        keep_tids.add(tid)
 
-            for tid in sorted(keep_tids):
-                rows = con_h.execute(
-                    "SELECT item_type, created_at_ms, item_json FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal ASC",
-                    (tid,),
-                ).fetchall()
-                last_agent = ""
-                for itype, cms, ij in rows:
-                    try:
-                        obj = json.loads(ij)
-                    except Exception:
-                        continue
-                    if itype == "agentMessage":
-                        txt = obj.get("text", "")
-                        if not txt and isinstance(obj.get("content"), list):
-                            txt = "\n".join(b.get("text", "") for b in obj["content"] if isinstance(b, dict))
-                        if txt and txt.strip():
-                            last_agent = txt.strip()
-                    elif itype == "userMessage":
-                        parts = [b.get("text", "") for b in (obj.get("content") or []) if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
-                        txt = BROWSER_CTX_RE.sub("", "\n".join(parts)).strip()
-                        if not txt or txt.startswith("<heartbeat>"):
+                for tid in sorted(keep_tids):
+                    rows = con_h.execute(
+                        "SELECT item_type, created_at_ms, item_json FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal ASC",
+                        (tid,),
+                    ).fetchall()
+                    last_agent = ""
+                    for itype, cms, ij in rows:
+                        try:
+                            obj = json.loads(ij)
+                        except Exception:
                             continue
-                        is_popup = txt.startswith("<send_user_message_question_reply>")
-                        day, ts_local = ms_to_local(cms)
-                        if not day:
-                            continue
-                        hk = (ts_local[:19], norm_hash(txt))
-                        if hk in seen_keys:
-                            continue
-                        seen_keys.add(hk)
-                        records.append({
-                            "agent": "Codex",
-                            "session_id": tid,
-                            "date": day,
-                            "timestamp": ts_local,
-                            "input_kind": "popup_answer" if is_popup else "message",
-                            "prev_reply": clean_snippet(last_agent, 900),
-                            "user_input": txt[:700],
-                        })
-            con_s.close()
-            con_h.close()
-        except Exception:
-            pass
+                        if itype == "agentMessage":
+                            txt = obj.get("text", "")
+                            if not txt and isinstance(obj.get("content"), list):
+                                txt = "\n".join(b.get("text", "") for b in obj["content"] if isinstance(b, dict))
+                            if txt and txt.strip():
+                                last_agent = txt.strip()
+                        elif itype == "userMessage":
+                            parts = [b.get("text", "") for b in (obj.get("content") or []) if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
+                            txt = BROWSER_CTX_RE.sub("", "\n".join(parts)).strip()
+                            if not txt or txt.startswith("<heartbeat>"):
+                                continue
+                            is_popup = txt.startswith("<send_user_message_question_reply>")
+                            day, ts_local = ms_to_local(cms)
+                            if not day:
+                                continue
+                            hk = (ts_local[:19], norm_hash(txt))
+                            if hk in seen_keys:
+                                continue
+                            seen_keys.add(hk)
+                            kind = "popup_answer" if is_popup else "message"
+                            toks, chs = token_metrics(txt, kind)
+                            db_recs.append({
+                                "agent": "Codex",
+                                "session_id": tid,
+                                "date": day,
+                                "timestamp": ts_local,
+                                "input_kind": kind,
+                                "prev_reply": clean_snippet(last_agent, 900),
+                                "user_input": txt[:700],
+                                "tokens": toks,
+                                "chars": chs,
+                            })
+                con_s.close()
+                con_h.close()
+                records.extend(db_recs)
+                _FILE_CACHE[("codex_db",)] = (db_sig, (db_recs, set(th_tids), set(excluded_tids)))
+            except Exception:
+                pass
 
     # Fallback: plain JSONL sessions (e.g., standalone Codex CLI without SQLite history)
     for f in sorted(glob.glob(os.path.expanduser("~/.codex/sessions/**/*.jsonl"), recursive=True)):
@@ -437,14 +585,18 @@ def collect_codex():
                             if hk in seen_keys:
                                 continue
                             seen_keys.add(hk)
+                            kind = "popup_answer" if txt.startswith("<send_user_message_question_reply>") else "message"
+                            toks, chs = token_metrics(txt, kind)
                             records.append({
                                 "agent": "Codex",
                                 "session_id": tid,
                                 "date": day,
                                 "timestamp": ts_local,
-                                "input_kind": "popup_answer" if txt.startswith("<send_user_message_question_reply>") else "message",
+                                "input_kind": kind,
                                 "prev_reply": clean_snippet(last_agent, 900),
                                 "user_input": txt[:700],
+                                "tokens": toks,
+                                "chars": chs,
                             })
         except Exception:
             continue
@@ -452,7 +604,13 @@ def collect_codex():
     return records
 
 
-def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"):
+def _parse_agy_file_cached(filepath, agent_name, default_kind="message"):
+    sig = _file_sig(filepath)
+    cache_key = ("agy", filepath, agent_name, default_kind)
+    cached = _FILE_CACHE.get(cache_key)
+    if cached and cached[0] == sig:
+        return cached[1]
+
     out = []
     cid = filepath.split("/brain/")[1].split("/")[0]
     steps = []
@@ -502,18 +660,18 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
                 ans = "A1: " + content.split("\nA1:", 1)[1].strip()
                 day, ts_local = iso_to_local(o.get("created_at"))
                 if day:
-                    hk = (day, ts_local[:16], norm_hash(ans))
-                    if hk not in seen_keys:
-                        seen_keys.add(hk)
-                        out.append({
-                            "agent": agent_name,
-                            "session_id": cid,
-                            "date": day,
-                            "timestamp": ts_local,
-                            "input_kind": "popup_answer",
-                            "prev_reply": clean_snippet((pending_askq + "\n---\n" + last_assistant).strip(), 1000),
-                            "user_input": ans[:700],
-                        })
+                    toks, chs = token_metrics(ans, "popup_answer")
+                    out.append(("popup", (day, ts_local[:16], norm_hash(ans)), {
+                        "agent": agent_name,
+                        "session_id": cid,
+                        "date": day,
+                        "timestamp": ts_local,
+                        "input_kind": "popup_answer",
+                        "prev_reply": clean_snippet((pending_askq + "\n---\n" + last_assistant).strip(), 1000),
+                        "user_input": ans[:700],
+                        "tokens": toks,
+                        "chars": chs,
+                    }))
                 pending_askq = None
         elif t == "USER_INPUT" and o.get("source") == "USER_EXPLICIT":
             pending_askq = None
@@ -525,19 +683,31 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
             day, ts_local = iso_to_local(o.get("created_at"))
             if not day:
                 continue
-            hk = (ts_local[:19], norm_hash(txt))
-            if hk in seen_keys:
-                continue
-            seen_keys.add(hk)
-            out.append({
+            kind = "goal" if txt.startswith("/goal") else default_kind
+            toks, chs = token_metrics(txt, kind)
+            out.append(("msg", (ts_local[:19], norm_hash(txt)), {
                 "agent": agent_name,
                 "session_id": cid,
                 "date": day,
                 "timestamp": ts_local,
-                "input_kind": "goal" if txt.startswith("/goal") else default_kind,
+                "input_kind": kind,
                 "prev_reply": clean_snippet(last_assistant, 900),
                 "user_input": txt[:700],
-            })
+                "tokens": toks,
+                "chars": chs,
+            }))
+
+    _FILE_CACHE[cache_key] = (sig, out)
+    return out
+
+
+def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"):
+    out = []
+    for _itype, hk, rec in _parse_agy_file_cached(filepath, agent_name, default_kind):
+        if hk in seen_keys:
+            continue
+        seen_keys.add(hk)
+        out.append(dict(rec))
     return out
 
 
@@ -571,14 +741,18 @@ def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
         if hk in seen_keys:
             continue
         seen_keys.add(hk)
+        kind = "cli_db" if agent_name == "Antigravity" else "message"
+        toks, chs = token_metrics(clean, kind)
         out.append({
             "agent": agent_name,
             "session_id": cid,
             "date": day,
             "timestamp": ts_local,
-            "input_kind": "cli_db" if agent_name == "Antigravity" else "message",
+            "input_kind": kind,
             "prev_reply": "",
             "user_input": clean[:700],
+            "tokens": toks,
+            "chars": chs,
         })
     return out
 
@@ -676,6 +850,7 @@ def collect_orca():
                         if hk in seen_keys:
                             continue
                         seen_keys.add(hk)
+                        toks, chs = token_metrics(txt, "message")
                         records.append({
                             "agent": "Orca",
                             "session_id": sid,
@@ -684,6 +859,8 @@ def collect_orca():
                             "input_kind": "message",
                             "prev_reply": clean_snippet(last_assistant, 900),
                             "user_input": txt[:700],
+                            "tokens": toks,
+                            "chars": chs,
                         })
             con.close()
         except Exception:
@@ -733,10 +910,17 @@ def refresh_records():
 
     fresh = collect_claude_code() + collect_codex() + collect_antigravity() + collect_orca()
     added = 0
+    updated = 0
     for r in fresh:
         k = make_key(r["agent"], r["timestamp"], r["user_input"])
         dh = (r["agent"], r["date"], norm_hash(r["user_input"]))
-        if k in existing or dh in existing_day_hash:
+        prev = existing.get(k) or existing_day_hash.get(dh)
+        if prev is not None:
+            # Backfill exact untruncated token/char counts onto pre-existing records without altering labels
+            if prev.get("tokens") is None or prev.get("chars") is None:
+                prev["tokens"] = r["tokens"]
+                prev["chars"] = r["chars"]
+                updated += 1
             continue
         max_id += 1
         r["id"] = max_id
@@ -745,9 +929,17 @@ def refresh_records():
         existing_day_hash[dh] = r
         added += 1
 
+    # Fallback token backfill for any historical record whose source transcript was pruned
+    for r in existing.values():
+        if r.get("tokens") is None or r.get("chars") is None:
+            toks, chs = token_metrics(r.get("user_input", ""), r.get("input_kind", "message"))
+            r["tokens"] = toks
+            r["chars"] = chs
+            updated += 1
+
     all_recs = sorted(existing.values(), key=lambda x: (x["timestamp"], x["agent"], x.get("id", 0)))
-    if added > 0 or not os.path.exists(RECORDS_PATH):
-        tmp = RECORDS_PATH + ".tmp"
+    if added > 0 or updated > 0 or not os.path.exists(RECORDS_PATH):
+        tmp = f"{RECORDS_PATH}.{os.getpid()}.tmp"
         with open(tmp, "w") as out_f:
             for r in all_recs:
                 out_f.write(json.dumps(r, ensure_ascii=False) + "\n")

@@ -45,10 +45,15 @@ Following the **Daily effective decisions** definition:
 
 ## Features
 
-- **Always-on-Top Floating HUD**: Compact corner widget (`390×264`) showing today's decision count, 14-day stacked sparkline, and per-agent breakdown across all macOS Spaces.
-- **Menu Bar Live Counter (`◆ <today>`)**: Click to show/hide the HUD, toggle **Compact HUD / Full Panel (`920×700`)**, toggle **Always on Top**, toggle **Launch at Login**, or open the full dashboard in your browser.
-- **Permanent Localhost Dashboard (`http://127.0.0.1:8790`)**: Interactive filters by agent, time range (`All Time / 60d / 30d / 14d`), `Decision Split` vs. `By Agent` view, dark/light mode, live 90s background sync, and **one-click 1600×2000 (4:5) PNG export**.
-- **100% Local & Private**: Reads only your local transcripts and stores a local cache in `~/Library/Application Support/AgentDecisionsHUD/records.jsonl`. Nothing ever leaves your machine.
+- **Decisions + Decision Tokens (Thought Density)**: Tracks both daily decision counts and **full untruncated decision tokens** (with an optional `≤500 tok/msg` anti-paste cap) so substantive engineering specs are distinguished from brief `"ok"` / `"1"` confirmations.
+- **Bar, Line & Smoothed Trend Charts**: Switch seamlessly between **Stacked Bar**, **Daily Line**, and **7-day Smoothed Monotone Spline** charts (in both `Decision Split` and `By Agent` modes) — and export any view as a **1600×2000 (4:5) PNG** card.
+- **Behavioral Insights Panel**:
+  - **Decision Depth & Outcome Density**: Pareto split across Micro (`≤10 tok`), Short (`11–40`), Substantive (`41–150`), and Deep (`>150 tok`), plus median/mean tokens when you go against vs. agree with the agent.
+  - **24-Hour Circadian Rhythm & Weekly Rhythm**: Peak decision hour, late-night share (`22:00–04:00`), deepest hour, weekday vs. weekend pace, and input channel mix (`Main / Side Chat / Popup / /goal / CLI`).
+  - **Streaks, Session Depth & Writing Volume**: Best/current streak, avg decisions & tokens per session, multi-agent synergy days, and equivalent book pages written.
+- **Always-on-Top Floating HUD**: Compact corner widget (`390×264`) with inline `# / tok` and `▊ / ∿` (bar vs. smoothed) toggles across all macOS Spaces.
+- **Menu Bar Live Counter (`◆ <today> · <tokens>`)**: Click to show/hide the HUD, toggle **Compact HUD / Full Panel (`920×700`)**, toggle **Always on Top**, toggle **Launch at Login**, or open the full dashboard in your browser.
+- **100% Local & Private**: Reads only your local transcripts with mtime-cached incremental refresh (~0.15s) and stores a local cache in `~/Library/Application Support/AgentDecisionsHUD/records.jsonl`. Nothing ever leaves your machine.
 
 ---
 

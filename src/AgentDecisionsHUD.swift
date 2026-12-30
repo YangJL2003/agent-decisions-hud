@@ -260,15 +260,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         }.resume()
     }
 
+    func formatCompact(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
+    }
+
     func updateBadge() {
         guard let url = URL(string: "\(baseURL)/api/stats") else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data = data,
+            guard let self = self,
+                  let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let today = obj["today_summary"] as? [String: Any],
                   let eff = today["eff"] as? Int else { return }
+            let toks = today["tokens"] as? Int ?? 0
+            let title = toks > 0 ? "◆ \(eff) · \(self.formatCompact(toks))" : "◆ \(eff)"
             DispatchQueue.main.async {
-                self?.statusItem.button?.title = "◆ \(eff)"
+                self.statusItem.button?.title = title
             }
         }.resume()
     }

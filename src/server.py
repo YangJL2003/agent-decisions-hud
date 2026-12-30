@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
 Localhost dashboard server for Agent Decisions HUD (http://127.0.0.1:8790).
+- Full Dashboard: http://127.0.0.1:8790/
+- Compact Floating HUD: http://127.0.0.1:8790/?hud=1
+- JSON API: GET /api/stats, POST /api/refresh, GET /health
 100% local, zero telemetry, zero external dependencies.
 """
 import json
@@ -19,13 +22,25 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("AGENT_HUD_PORT", "8790"))
 LOCAL_TZ = datetime.now().astimezone().tzinfo
 AGENTS = ["Claude Code", "Antigravity", "Codex", "Orca"]
+LABELS = ["no_rec", "went_against", "agreed", "skip"]
+TOKEN_CAP = 500
 
 STATE_LOCK = threading.Lock()
 CACHED_STATS = None
 
 
+def _rec_tokens(r):
+    t = r.get("tokens")
+    if isinstance(t, (int, float)) and t >= 0:
+        return int(t)
+    toks, _ = collector.token_metrics(r.get("user_input", ""), r.get("input_kind", "message"))
+    return toks
+
+
 def build_stats(records):
-    today_iso = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    now_local = datetime.now(LOCAL_TZ)
+    today_iso = now_local.strftime("%Y-%m-%d")
+    tz_name = now_local.tzname() or "Local"
     eff_dates = [r["date"] for r in records if r.get("label") != "skip" and r.get("date")]
     d0 = date.fromisoformat(min(eff_dates)) if eff_dates else date.fromisoformat(today_iso)
     d1 = max(date.fromisoformat(max(eff_dates)), date.fromisoformat(today_iso)) if eff_dates else date.fromisoformat(today_iso)
@@ -36,16 +51,57 @@ def build_stats(records):
         days.append(cur.isoformat())
         cur += timedelta(days=1)
 
-    daily = {d: {a: [0, 0, 0, 0] for a in AGENTS} for d in days}
-    lbl_idx = {"no_rec": 0, "went_against": 1, "agreed": 2, "skip": 3}
+    day_to_idx = {d: i for i, d in enumerate(days)}
+    agent_to_idx = {a: i for i, a in enumerate(AGENTS)}
+    lbl_to_idx = {l: i for i, l in enumerate(LABELS)}
 
+    daily = {d: {a: [0, 0, 0, 0] for a in AGENTS} for d in days}
+    daily_tokens = {d: {a: [0, 0, 0, 0] for a in AGENTS} for d in days}
+    daily_tokens_cap = {d: {a: [0, 0, 0, 0] for a in AGENTS} for d in days}
+
+    kinds = []
+    kind_to_idx = {}
+    sess_to_idx = {}
+    events = []
     recent_decisions = []
+
     for r in records:
         d = r.get("date")
         a = r.get("agent")
         l = r.get("label", "no_rec")
+        li = lbl_to_idx.get(l, 0)
+        toks = _rec_tokens(r)
+        toks_cap = min(toks, TOKEN_CAP)
+
         if d in daily and a in daily[d]:
-            daily[d][a][lbl_idx.get(l, 0)] += 1
+            daily[d][a][li] += 1
+            daily_tokens[d][a][li] += toks
+            daily_tokens_cap[d][a][li] += toks_cap
+
+            ts = r.get("timestamp") or ""
+            hr = int(ts[11:13]) if len(ts) >= 13 and ts[11:13].isdigit() else 12
+            try:
+                dow = date.fromisoformat(d).weekday()  # 0=Mon..6=Sun
+            except Exception:
+                dow = 0
+            k_name = r.get("input_kind") or "message"
+            if k_name not in kind_to_idx:
+                kind_to_idx[k_name] = len(kinds)
+                kinds.append(k_name)
+            s_key = f"{a}:{r.get('session_id') or 'default'}"
+            if s_key not in sess_to_idx:
+                sess_to_idx[s_key] = len(sess_to_idx)
+            events.append([
+                day_to_idx[d],
+                hr,
+                dow,
+                agent_to_idx[a],
+                li,
+                kind_to_idx[k_name],
+                toks,
+                sess_to_idx[s_key],
+            ])
+
         if l != "skip":
             recent_decisions.append({
                 "ts": r.get("timestamp", ""),
@@ -53,26 +109,40 @@ def build_stats(records):
                 "agent": a,
                 "kind": r.get("input_kind", "message"),
                 "label": l,
+                "tokens": toks,
                 "text": (r.get("user_input") or "").replace("\n", " ")[:120],
             })
 
     recent_decisions = recent_decisions[-30:][::-1]
     today_counts = {a: daily[today_iso][a] for a in AGENTS}
+    today_toks = {a: daily_tokens[today_iso][a] for a in AGENTS}
+    today_toks_cap = {a: daily_tokens_cap[today_iso][a] for a in AGENTS}
     today_eff = sum(c[0] + c[1] + c[2] for c in today_counts.values())
+    today_eff_tok = sum(c[0] + c[1] + c[2] for c in today_toks.values())
+    today_eff_tok_cap = sum(c[0] + c[1] + c[2] for c in today_toks_cap.values())
 
     return {
-        "updated_at": datetime.now(LOCAL_TZ).isoformat(timespec="seconds"),
+        "updated_at": now_local.isoformat(timespec="seconds"),
+        "tz_name": tz_name,
         "today": today_iso,
+        "token_cap": TOKEN_CAP,
         "today_summary": {
             "eff": today_eff,
             "no_rec": sum(c[0] for c in today_counts.values()),
             "went_against": sum(c[1] for c in today_counts.values()),
             "agreed": sum(c[2] for c in today_counts.values()),
+            "tokens": today_eff_tok,
+            "tokens_cap": today_eff_tok_cap,
             "by_agent": {a: today_counts[a][0] + today_counts[a][1] + today_counts[a][2] for a in AGENTS},
+            "tokens_by_agent": {a: today_toks[a][0] + today_toks[a][1] + today_toks[a][2] for a in AGENTS},
         },
         "agents": AGENTS,
+        "kinds": kinds,
         "days": days,
         "daily": daily,
+        "daily_tokens": daily_tokens,
+        "daily_tokens_cap": daily_tokens_cap,
+        "events": events,
         "total_records": len(records),
         "recent": recent_decisions,
     }
@@ -119,27 +189,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
   :root {
     --bg: #f8f9fb; --card: #ffffff; --muted: #eef0f4; --fg: #181a1f; --sub: #5f6368;
     --border: #e4e7ec; --hover: #e9edf3; --popover: #18181b; --popover-fg: #fafafa;
-    --axis: #5f6368; --grid: #eaecf0;
+    --axis: #5f6368; --grid: #eaecf0; --accent: #1a73e8;
   }
   [data-theme="dark"] {
     --bg: #111317; --card: #191c22; --muted: #22262e; --fg: #f3f4f6; --sub: #9ca3af;
     --border: #2a2f3a; --hover: #2d3340; --popover: #0b0d10; --popover-fg: #f9fafb;
-    --axis: #6b7280; --grid: #252932;
+    --axis: #6b7280; --grid: #252932; --accent: #60a5fa;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
     background: var(--bg); color: var(--fg); line-height: 1.45; -webkit-font-smoothing: antialiased;
   }
-  .app { max-width: 1080px; margin: 0 auto; padding: 22px 24px 36px; }
-  .top-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+  .app { max-width: 1120px; margin: 0 auto; padding: 22px 24px 42px; }
+  .top-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
   .title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-  .subtitle { font-size: 13px; color: var(--sub); margin-top: 2px; }
+  .subtitle { font-size: 12.5px; color: var(--sub); margin-top: 2px; }
   .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .today-badge {
     display: inline-flex; align-items: center; gap: 6px;
     background: rgba(26,115,232,0.12); color: #1a73e8;
     font-size: 12.5px; font-weight: 600; padding: 5px 11px; border-radius: 999px;
+    font-variant-numeric: tabular-nums;
   }
   [data-theme="dark"] .today-badge { background: rgba(138,180,248,0.16); color: #8ab4f8; }
   .live-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; display: inline-block; }
@@ -151,36 +222,78 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn:hover { background: var(--hover); }
   .btn-primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }
   .btn-primary:hover { background: #1557b0; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
   .seg-group { display: inline-flex; background: var(--muted); border: 1px solid var(--border); border-radius: 9px; padding: 2px; gap: 2px; }
   .seg-btn {
     border: none; background: transparent; color: var(--sub); font-size: 12px; font-weight: 500;
-    padding: 5px 10px; border-radius: 7px; cursor: pointer; font-family: inherit;
+    padding: 5px 10px; border-radius: 7px; cursor: pointer; font-family: inherit; white-space: nowrap;
   }
   .seg-btn:hover { color: var(--fg); background: var(--hover); }
   .seg-btn.active { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
-  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; }
-  .kpi-label { font-size: 11.5px; color: var(--sub); margin-bottom: 4px; }
-  .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-size: 11.5px; color: var(--sub); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+  @media (max-width: 960px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 620px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .kpi.highlight { border-color: rgba(26,115,232,0.45); }
+  .kpi-label { font-size: 11px; color: var(--sub); margin-bottom: 4px; font-weight: 500; }
+  .kpi-val { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
+  .kpi-unit { font-size: 12px; font-weight: 500; opacity: 0.72; }
+  .kpi-sub { font-size: 11px; color: var(--sub); margin-top: 4px; font-variant-numeric: tabular-nums; }
+
   .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 16px; }
-  .legend { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 12px; font-size: 12.5px; }
+  .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; }
   .legend-item { display: inline-flex; align-items: center; gap: 6px; }
   .swatch { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
+  .swatch-line { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
+  .chart-note { font-size: 11.5px; color: var(--sub); }
   svg.bar-svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .section-title { font-size: 13.5px; font-weight: 600; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+
+  .insights-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 820px) { .insights-grid { grid-template-columns: 1fr; } }
+  .insight-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 15px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .section-title { font-size: 13.5px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .section-sub { font-size: 11px; font-weight: 400; color: var(--sub); }
+
+  .tier-row { display: grid; grid-template-columns: 122px 1fr 124px; align-items: center; gap: 8px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .tier-name { font-weight: 500; color: var(--fg); white-space: nowrap; }
+  .tier-bars { display: flex; flex-direction: column; gap: 3px; }
+  .tier-track { height: 7px; border-radius: 4px; background: var(--muted); overflow: hidden; }
+  .tier-fill { height: 100%; border-radius: 4px; }
+  .tier-nums { text-align: right; color: var(--sub); font-size: 11px; white-space: nowrap; }
+
+  .outcome-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .outcome-box { background: var(--bg); border-radius: 8px; padding: 7px 8px; font-variant-numeric: tabular-nums; }
+  .outcome-lbl { font-size: 10px; color: var(--sub); font-weight: 600; }
+  .outcome-val { font-size: 14px; font-weight: 700; margin-top: 2px; }
+  .outcome-sub { font-size: 10px; color: var(--sub); }
+
+  .mini-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px; font-size: 11px; color: var(--sub); font-variant-numeric: tabular-nums; }
+  .chip b { color: var(--fg); font-weight: 600; }
+
+  .stat-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .stat-tile { background: var(--bg); border-radius: 9px; padding: 10px 11px; font-variant-numeric: tabular-nums; }
+  .stat-tile-lbl { font-size: 10.5px; color: var(--sub); }
+  .stat-tile-val { font-size: 17px; font-weight: 700; margin-top: 2px; letter-spacing: -0.01em; }
+  .stat-tile-sub { font-size: 10.5px; color: var(--sub); margin-top: 2px; }
+
+  .chan-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--muted); }
+  .chan-legend { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 11px; color: var(--sub); font-variant-numeric: tabular-nums; }
+
   .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  th { text-align: right; font-weight: 600; color: var(--sub); padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th { text-align: right; font-weight: 600; color: var(--sub); padding: 6px 7px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th:first-child, td:first-child { text-align: left; }
-  td { text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { text-align: right; padding: 7px 7px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   tr:last-child td { border-bottom: none; font-weight: 600; }
   .pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-  .mini-bar { display: inline-flex; height: 7px; width: 72px; border-radius: 3px; overflow: hidden; background: var(--muted); vertical-align: middle; }
-  .recent-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .mini-bar { display: inline-flex; height: 7px; width: 64px; border-radius: 3px; overflow: hidden; background: var(--muted); vertical-align: middle; }
+
+  .recent-list { display: flex; flex-direction: column; gap: 6px; max-height: 230px; overflow-y: auto; }
   .recent-item { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 6px 8px; border-radius: 7px; background: var(--bg); }
   .tag { font-size: 10.5px; font-weight: 600; padding: 2px 6px; border-radius: 5px; white-space: nowrap; }
   .tag-no_rec { background: rgba(26,115,232,0.14); color: #1a73e8; }
@@ -188,12 +301,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tag-agreed { background: rgba(156,163,175,0.22); color: var(--sub); }
   [data-theme="dark"] .tag-no_rec { color: #60a5fa; }
   [data-theme="dark"] .tag-went_against { color: #93c5fd; }
+  .tok-pill { font-size: 10.5px; font-weight: 600; padding: 2px 6px; border-radius: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; background: var(--muted); color: var(--sub); }
+  .tok-pill.deep { background: rgba(139,92,246,0.16); color: #7c3aed; }
+  .tok-pill.sub { background: rgba(16,163,127,0.15); color: #0f766e; }
+  [data-theme="dark"] .tok-pill.deep { color: #c4b5fd; }
+  [data-theme="dark"] .tok-pill.sub { color: #5eead4; }
   .recent-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .recent-ts { color: var(--sub); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
   .tooltip {
     position: fixed; pointer-events: none; background: var(--popover); color: var(--popover-fg);
     border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 8px 10px;
-    font-size: 11.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 999; display: none; min-width: 180px;
+    font-size: 11.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 999; display: none; min-width: 195px;
   }
   .tt-date { font-weight: 700; margin-bottom: 4px; }
   .tt-row { display: flex; justify-content: space-between; gap: 14px; font-variant-numeric: tabular-nums; }
@@ -202,21 +321,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   /* ===== COMPACT FLOATING HUD MODE (?hud=1) ===== */
   body.hud-mode { overflow: hidden; background: var(--bg); width: 100%; }
-  .hud { padding: 10px 12px 10px; display: flex; flex-direction: column; gap: 7px; height: 100vh; width: 100%; justify-content: space-between; }
-  .hud-top { display: flex; justify-content: space-between; align-items: center; min-width: 0; }
+  .hud { padding: 9px 11px 9px; display: flex; flex-direction: column; gap: 6px; height: 100vh; width: 100%; justify-content: space-between; }
+  .hud-top { display: flex; justify-content: space-between; align-items: center; min-width: 0; gap: 6px; }
   .hud-big { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-  .hud-num { font-size: 28px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; line-height: 1; }
-  .hud-lbl { font-size: 11.5px; color: var(--sub); font-weight: 500; white-space: nowrap; }
-  .hud-btns { display: flex; gap: 4px; flex-shrink: 0; }
-  .hud-btn { border: 1px solid var(--border); background: var(--card); color: var(--sub); font-size: 11px; padding: 3px 7px; border-radius: 6px; cursor: pointer; font-family: inherit; }
+  .hud-num { font-size: 26px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; line-height: 1; }
+  .hud-lbl { font-size: 11px; color: var(--sub); font-weight: 500; white-space: nowrap; }
+  .hud-btns { display: flex; gap: 3px; flex-shrink: 0; }
+  .hud-btn { border: 1px solid var(--border); background: var(--card); color: var(--sub); font-size: 10.5px; font-weight: 600; padding: 3px 6px; border-radius: 6px; cursor: pointer; font-family: inherit; }
   .hud-btn:hover { color: var(--fg); background: var(--hover); }
-  .hud-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--sub); font-variant-numeric: tabular-nums; }
-  .hud-chart { background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 7px 8px 5px; width: 100%; }
+  .hud-btn.on { background: rgba(26,115,232,0.14); color: var(--accent); border-color: rgba(26,115,232,0.35); }
+  .hud-meta { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--sub); font-variant-numeric: tabular-nums; }
+  .hud-chart { background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 6px 8px 4px; width: 100%; }
   .hud-agents { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; width: 100%; }
   .hud-pill { background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 4px 3px; text-align: center; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; }
   .hud-pill-name { font-size: 9.5px; color: var(--sub); display: flex; align-items: center; justify-content: center; gap: 3px; white-space: nowrap; }
-  .hud-pill-val { font-size: 12px; font-weight: 700; margin-top: 1px; white-space: nowrap; }
-  .hud-pill-sub { font-size: 9px; font-weight: 400; color: var(--sub); display: block; line-height: 1.1; }
+  .hud-pill-val { font-size: 11.5px; font-weight: 700; margin-top: 1px; white-space: nowrap; }
+  .hud-pill-sub { font-size: 8.8px; font-weight: 400; color: var(--sub); display: block; line-height: 1.1; }
 </style>
 </head>
 <body>
@@ -226,11 +346,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 const IS_HUD = new URLSearchParams(location.search).get("hud") === "1";
 const DECISION_COLORS = { no_rec: "#1A73E8", went_against: "#8AB4F8", agreed: "#C5C9CE" };
+const DECISION_LINE_COLORS = { total: "#1A73E8", no_rec: "#1A73E8", went_against: "#F59E0B", agreed: "#6B7280" };
 const AGENT_COLORS = { "Claude Code": "#D97757", "Antigravity": "#1A73E8", "Codex": "#10A37F", "Orca": "#8B5CF6" };
 const AGENT_SHORT = { "Claude Code": "Claude", "Antigravity": "AGY", "Codex": "Codex", "Orca": "Orca" };
+const CHAN_COLORS = { message: "#1A73E8", side_chat: "#8B5CF6", cli_history: "#D97757", popup_answer: "#10A37F", goal: "#F59E0B", cli_db: "#64748B" };
+const CHAN_LABELS = { message: "Main Chat", side_chat: "Side Chat", cli_history: "CLI History", popup_answer: "Popup Q&A", goal: "/goal", cli_db: "CLI DB" };
+const DOW_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 let DATA = null;
-let state = { agent: "ALL", range: "all", mode: "decision" };
+let state = {
+  agent: "ALL",
+  range: "all",
+  metric: "decisions", // decisions | tokens | tokens_cap
+  chart: "bar",        // bar | line | smoothed
+  mode: "decision",    // decision | agent
+  hudMetric: "decisions", // decisions | tokens
+  hudSmooth: false,
+};
 
 function applyTheme(t) {
   if (t === "system") {
@@ -248,17 +380,271 @@ if (window.matchMedia) {
 }
 
 function fmtDate(iso) {
-  const [y, m, d] = iso.split("-").map(Number);
+  const [, m, d] = iso.split("-").map(Number);
   const ms = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
   return `${ms[m-1]} ${d}`;
 }
 
-function getVisibleDays() {
-  let days = DATA.days.slice();
-  if (state.range === "14") days = days.slice(-14);
-  else if (state.range === "30") days = days.slice(-30);
-  else if (state.range === "60") days = days.slice(-60);
-  return days;
+function fmtCompact(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e4) return (n / 1e3).toFixed(1) + "k";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(Math.round(n));
+}
+
+function fmtMetricVal(n, isTok) {
+  if (!isTok) return Math.round(n).toLocaleString();
+  if (n >= 10000) return (n / 1000).toFixed(1) + "k";
+  return Math.round(n).toLocaleString();
+}
+
+function niceAxis(maxVal) {
+  const raw = Math.max(5, maxVal);
+  const exp = Math.pow(10, Math.floor(Math.log10(raw)));
+  const frac = raw / exp;
+  let stepBase;
+  if (frac <= 1.5) stepBase = 0.25;
+  else if (frac <= 3) stepBase = 0.5;
+  else if (frac <= 6) stepBase = 1;
+  else stepBase = 2;
+  const step = Math.max(1, Math.round(stepBase * exp));
+  const yMax = Math.max(step, Math.ceil(raw / step) * step);
+  return { step, yMax };
+}
+
+function rollingMean(values, win) {
+  const n = values.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - win + 1);
+    let s = 0;
+    for (let j = start; j <= i; j++) s += values[j];
+    out[i] = s / (i - start + 1);
+  }
+  return out;
+}
+
+// Fritsch-Carlson monotone cubic Hermite spline (never overshoots below 0!)
+function monotoneSplinePath(pts) {
+  const n = pts.length;
+  if (n === 0) return "";
+  if (n === 1) return `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)}`;
+  if (n === 2) return `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)} L ${pts[1][0].toFixed(2)} ${pts[1][1].toFixed(2)}`;
+
+  const dx = new Array(n - 1), dy = new Array(n - 1), m = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1][0] - pts[i][0];
+    dy[i] = pts[i + 1][1] - pts[i][1];
+    m[i] = dx[i] !== 0 ? dy[i] / dx[i] : 0;
+  }
+  const t = new Array(n);
+  t[0] = m[0];
+  t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) t[i] = 0;
+    else t[i] = (m[i - 1] + m[i]) / 2;
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-9) {
+      t[i] = 0;
+      t[i + 1] = 0;
+    } else {
+      const a = t[i] / m[i], b = t[i + 1] / m[i];
+      const h = Math.hypot(a, b);
+      if (h > 3) {
+        t[i] = (3 / h) * a * m[i];
+        t[i + 1] = (3 / h) * b * m[i];
+      }
+    }
+  }
+  let d = `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    const cx1 = pts[i][0] + h, cy1 = pts[i][1] + h * t[i];
+    const cx2 = pts[i + 1][0] - h, cy2 = pts[i + 1][1] - h * t[i + 1];
+    d += ` C ${cx1.toFixed(2)} ${cy1.toFixed(2)}, ${cx2.toFixed(2)} ${cy2.toFixed(2)}, ${pts[i + 1][0].toFixed(2)} ${pts[i + 1][1].toFixed(2)}`;
+  }
+  return d;
+}
+
+function drawMonotoneCanvas(ctx, pts) {
+  const n = pts.length;
+  if (n === 0) return;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  if (n === 1) return;
+  if (n === 2) { ctx.lineTo(pts[1][0], pts[1][1]); return; }
+  const dx = new Array(n - 1), m = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1][0] - pts[i][0];
+    m[i] = dx[i] !== 0 ? (pts[i + 1][1] - pts[i][1]) / dx[i] : 0;
+  }
+  const t = new Array(n);
+  t[0] = m[0]; t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) t[i] = (m[i - 1] * m[i] <= 0) ? 0 : (m[i - 1] + m[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-9) { t[i] = 0; t[i + 1] = 0; }
+    else {
+      const a = t[i] / m[i], b = t[i + 1] / m[i], h = Math.hypot(a, b);
+      if (h > 3) { t[i] = (3 / h) * a * m[i]; t[i + 1] = (3 / h) * b * m[i]; }
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    ctx.bezierCurveTo(
+      pts[i][0] + h, pts[i][1] + h * t[i],
+      pts[i + 1][0] - h, pts[i + 1][1] - h * t[i + 1],
+      pts[i + 1][0], pts[i + 1][1]
+    );
+  }
+}
+
+function getVisibleDaysWithRange() {
+  const total = DATA.days.length;
+  let startIdx = 0;
+  if (state.range === "14") startIdx = Math.max(0, total - 14);
+  else if (state.range === "30") startIdx = Math.max(0, total - 30);
+  else if (state.range === "60") startIdx = Math.max(0, total - 60);
+  return { startIdx, days: DATA.days.slice(startIdx) };
+}
+
+function getDailySource(metric) {
+  if (metric === "tokens") return DATA.daily_tokens || DATA.daily;
+  if (metric === "tokens_cap") return DATA.daily_tokens_cap || DATA.daily_tokens || DATA.daily;
+  return DATA.daily;
+}
+
+function medianOf(arr) {
+  if (!arr.length) return 0;
+  const s = arr.slice().sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+}
+
+function computeInsights(startIdx, days) {
+  const events = DATA.events || [];
+  const selAgentIdx = state.agent === "ALL" ? -1 : DATA.agents.indexOf(state.agent);
+  const cap = DATA.token_cap || 500;
+  const useCap = state.metric === "tokens_cap";
+
+  const tierDefs = [
+    { key: "micro", label: "Micro (≤10 tok)", test: t => t <= 10, color: "#94A3B8" },
+    { key: "short", label: "Short (11–40)", test: t => t >= 11 && t <= 40, color: "#60A5FA" },
+    { key: "sub",   label: "Substantive (41–150)", test: t => t >= 41 && t <= 150, color: "#1A73E8" },
+    { key: "deep",  label: "Deep (>150 tok)", test: t => t > 150, color: "#7C3AED" },
+  ];
+  const tiers = tierDefs.map(d => ({ ...d, count: 0, tokens: 0 }));
+
+  const outcomeToks = [[], [], [], []]; // no_rec, went_against, agreed, skip
+  const byHour = Array.from({ length: 24 }, () => ({ count: 0, tokens: 0 }));
+  const byDow = Array.from({ length: 7 }, () => ({ count: 0, tokens: 0, activeDays: new Set() }));
+  const byChan = {};
+  const sessStats = new Map();
+  const dayAgents = new Map();
+  const activeDateSet = new Set();
+
+  let effToks = [];
+  let maxPrompt = { tokens: 0, date: "", agent: "" };
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const di = ev[0];
+    if (di < startIdx) continue;
+    const hr = ev[1], dow = ev[2], ai = ev[3], li = ev[4], ki = ev[5], rawTok = ev[6], si = ev[7];
+    if (selAgentIdx !== -1 && ai !== selAgentIdx) continue;
+    const tok = useCap ? Math.min(rawTok, cap) : rawTok;
+
+    outcomeToks[li].push(tok);
+    if (li === 3) continue; // skip excluded from effective insights
+
+    effToks.push(tok);
+    const dStr = DATA.days[di];
+    activeDateSet.add(dStr);
+    if (!dayAgents.has(di)) dayAgents.set(di, new Set());
+    dayAgents.get(di).add(ai);
+
+    for (let t = 0; t < tiers.length; t++) {
+      if (tiers[t].test(rawTok)) {
+        tiers[t].count++;
+        tiers[t].tokens += tok;
+        break;
+      }
+    }
+
+    byHour[hr].count++;
+    byHour[hr].tokens += tok;
+
+    byDow[dow].count++;
+    byDow[dow].tokens += tok;
+    byDow[dow].activeDays.add(di);
+
+    const kName = (DATA.kinds && DATA.kinds[ki]) || "message";
+    if (!byChan[kName]) byChan[kName] = { count: 0, tokens: 0 };
+    byChan[kName].count++;
+    byChan[kName].tokens += tok;
+
+    let ss = sessStats.get(si);
+    if (!ss) { ss = { count: 0, tokens: 0, agent: DATA.agents[ai] }; sessStats.set(si, ss); }
+    ss.count++;
+    ss.tokens += tok;
+
+    if (rawTok > maxPrompt.tokens) {
+      maxPrompt = { tokens: rawTok, date: dStr, agent: DATA.agents[ai] };
+    }
+  }
+
+  // Streaks across visible days
+  let curStreak = 0, bestStreak = 0, bestStart = "", bestEnd = "", run = 0, runStart = "";
+  for (let i = 0; i < days.length; i++) {
+    const d = days[i];
+    if (activeDateSet.has(d)) {
+      if (run === 0) runStart = d;
+      run++;
+      if (run > bestStreak) { bestStreak = run; bestStart = runStart; bestEnd = d; }
+    } else {
+      run = 0;
+    }
+  }
+  // Current streak ending today or yesterday
+  for (let i = days.length - 1; i >= 0; i--) {
+    if (activeDateSet.has(days[i])) curStreak++;
+    else if (i === days.length - 1) continue; // today may have 0 so far
+    else break;
+  }
+
+  let multiAgentDays = 0;
+  for (const s of dayAgents.values()) if (s.size >= 2) multiAgentDays++;
+
+  let maxSess = { count: 0, tokens: 0, agent: "" };
+  for (const ss of sessStats.values()) {
+    if (ss.count > maxSess.count) maxSess = ss;
+  }
+
+  const totalEff = effToks.length;
+  const totalTok = effToks.reduce((a, b) => a + b, 0);
+  const medTok = medianOf(effToks);
+  const sortedEff = effToks.slice().sort((a, b) => a - b);
+  const p90Tok = sortedEff.length ? sortedEff[Math.floor(sortedEff.length * 0.9)] : 0;
+
+  let peakHour = 0, deepestHour = 0, deepestAvg = 0;
+  let nightCount = 0;
+  for (let h = 0; h < 24; h++) {
+    if (byHour[h].count > byHour[peakHour].count) peakHour = h;
+    if (byHour[h].count >= 5) {
+      const avg = byHour[h].tokens / byHour[h].count;
+      if (avg > deepestAvg) { deepestAvg = avg; deepestHour = h; }
+    }
+    if (h >= 22 || h <= 3) nightCount += byHour[h].count;
+  }
+
+  return {
+    tiers, outcomeToks, byHour, byDow, byChan,
+    totalEff, totalTok, medTok, p90Tok,
+    curStreak, bestStreak, bestStart, bestEnd,
+    sessionCount: sessStats.size, maxSess,
+    multiAgentDays, activeDayCount: activeDateSet.size,
+    peakHour, deepestHour, deepestAvg, nightCount, maxPrompt,
+  };
 }
 
 async function fetchStats() {
@@ -280,10 +666,36 @@ async function triggerRefresh() {
   }
 }
 
+function buildSeries(days, metric, selAgents) {
+  const src = getDailySource(metric);
+  const srcCnt = DATA.daily;
+  const srcTok = DATA.daily_tokens || DATA.daily;
+  const srcCap = DATA.daily_tokens_cap || srcTok;
+  return days.map(d => {
+    let nr = 0, wa = 0, ag = 0, sk = 0;
+    let cntTot = 0, tokTot = 0, capTot = 0;
+    const perAgent = {};
+    for (const a of selAgents) {
+      const c = src[d][a];
+      nr += c[0]; wa += c[1]; ag += c[2]; sk += c[3];
+      perAgent[a] = c[0] + c[1] + c[2];
+      const cc = srcCnt[d][a], ct = srcTok[d][a], cp = srcCap[d][a];
+      cntTot += cc[0] + cc[1] + cc[2];
+      tokTot += ct[0] + ct[1] + ct[2];
+      capTot += cp[0] + cp[1] + cp[2];
+    }
+    return { d, nr, wa, ag, sk, tot: nr + wa + ag, cntTot, tokTot, capTot, perAgent };
+  });
+}
+
 function export4x5Png() {
   if (!DATA) return;
-  const days = getVisibleDays();
+  const { days } = getVisibleDaysWithRange();
   const selAgents = state.agent === "ALL" ? DATA.agents : [state.agent];
+  const isTok = state.metric !== "decisions";
+  const series = buildSeries(days, state.metric, selAgents);
+  const smoothWin = series.length <= 16 ? 5 : 7;
+
   const W = 1600, H = 2000;
   const c = document.createElement("canvas");
   c.width = W; c.height = H;
@@ -292,40 +704,64 @@ function export4x5Png() {
   ctx.fillStyle = "#FBFBFB";
   ctx.fillRect(0, 0, W, H);
   ctx.fillStyle = "#1F2328";
-  ctx.font = "700 62px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-  ctx.fillText("Daily effective decisions", 124, 188);
+  ctx.font = "700 60px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+  const titleTxt = state.metric === "decisions"
+    ? "Daily effective decisions"
+    : state.metric === "tokens_cap"
+      ? "Daily decision tokens (≤500 cap)"
+      : "Daily decision tokens";
+  ctx.fillText(titleTxt, 124, 184);
 
   const scope = state.agent === "ALL" ? "Claude Code, Antigravity, Codex & Orca" : state.agent;
   const yr = days[days.length - 1].slice(0, 4);
+  const chartTag = state.chart === "smoothed" ? ` · ${smoothWin}d smoothed` : state.chart === "line" ? " · daily line" : "";
   ctx.fillStyle = "#5F6368";
-  ctx.font = "400 36px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-  ctx.fillText(`${scope}, ${fmtDate(days[0])} – ${fmtDate(days[days.length-1])}, ${yr}`, 124, 282);
+  ctx.font = "400 35px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+  ctx.fillText(`${scope}, ${fmtDate(days[0])} – ${fmtDate(days[days.length - 1])}, ${yr}${chartTag}`, 124, 272);
 
-  const drawSw = (x, y, col, lbl) => {
-    ctx.fillStyle = col; ctx.fillRect(x, y, 34, 34);
+  const drawSw = (x, y, col, lbl, isLine) => {
+    ctx.fillStyle = col;
+    if (isLine) ctx.fillRect(x, y + 13, 40, 8);
+    else ctx.fillRect(x, y, 34, 34);
     ctx.fillStyle = "#1F2328";
-    ctx.font = "400 38px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-    ctx.fillText(lbl, x + 52, y + 30);
+    ctx.font = "400 36px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+    ctx.fillText(lbl, x + 54, y + 29);
   };
-  drawSw(124, 382, DECISION_COLORS.no_rec, "No agent recommendation");
-  drawSw(784, 382, DECISION_COLORS.went_against, "Went against the agent");
-  drawSw(124, 464, "#DADCE0", "Agreed with the agent");
+
+  if (state.mode === "decision") {
+    if (state.chart === "bar") {
+      drawSw(124, 370, DECISION_COLORS.no_rec, "No agent recommendation", false);
+      drawSw(784, 370, DECISION_COLORS.went_against, "Went against the agent", false);
+      drawSw(124, 450, "#DADCE0", "Agreed with the agent", false);
+    } else {
+      drawSw(124, 370, DECISION_LINE_COLORS.total, state.chart === "smoothed" ? `${smoothWin}d smoothed total` : "Daily total", true);
+      drawSw(720, 370, DECISION_LINE_COLORS.went_against, "Went against", true);
+      drawSw(1120, 370, DECISION_LINE_COLORS.agreed, "Agreed", true);
+      if (state.chart === "smoothed") drawSw(124, 446, "#C5CED8", "Raw daily", true);
+    }
+  } else {
+    const coords = [[124, 370], [560, 370], [980, 370], [124, 446]];
+    DATA.agents.forEach((a, idx) => drawSw(coords[idx][0], coords[idx][1], AGENT_COLORS[a], a, state.chart !== "bar"));
+  }
 
   ctx.fillStyle = "#1F2328";
-  ctx.font = "500 39px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-  ctx.fillText("Decisions", 124, 604);
+  ctx.font = "500 38px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+  ctx.fillText(isTok ? "Tokens" : "Decisions", 124, 594);
 
-  const series = days.map(d => {
-    let nr=0, wa=0, ag=0;
-    for (const a of selAgents) { const [c0,c1,c2] = DATA.daily[d][a]; nr+=c0; wa+=c1; ag+=c2; }
-    return { d, nr, wa, ag, tot: nr+wa+ag };
-  });
+  const smoothTot = rollingMean(series.map(s => s.tot), smoothWin);
+  let maxV;
+  if (state.chart === "smoothed" && state.mode === "agent") {
+    maxV = Math.max(5, ...DATA.agents.flatMap(a => rollingMean(series.map(s => s.perAgent[a] || 0), smoothWin)));
+  } else if (state.chart === "smoothed") {
+    maxV = Math.max(5, ...series.map(s => s.tot), ...smoothTot);
+  } else if (state.chart === "line" && state.mode === "agent") {
+    maxV = Math.max(5, ...series.flatMap(s => DATA.agents.map(a => s.perAgent[a] || 0)));
+  } else {
+    maxV = Math.max(5, ...series.map(s => s.tot));
+  }
+  const { step, yMax } = niceAxis(maxV);
 
-  const maxV = Math.max(10, ...series.map(s => s.tot));
-  const step = maxV <= 25 ? 5 : maxV <= 70 ? 10 : maxV <= 120 ? 20 : 30;
-  const yMax = Math.ceil(maxV / step) * step;
-
-  const padL = 124, plotL = 244, plotR = W - 124, plotT = 712, plotB = 1810;
+  const padL = 124, plotL = 258, plotR = W - 124, plotT = 702, plotB = 1800;
   const plotW = plotR - plotL, plotH = plotB - plotT;
 
   for (let yv = 0; yv <= yMax; yv += step) {
@@ -334,49 +770,119 @@ function export4x5Png() {
     ctx.lineWidth = yv === 0 ? 4.4 : 2.4;
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(plotR, y); ctx.stroke();
     ctx.fillStyle = "#5F6368";
-    ctx.font = "400 38px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-    ctx.fillText(String(yv), padL + 4, y - 16);
+    ctx.font = "400 36px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+    ctx.fillText(isTok ? fmtCompact(yv) : String(yv), padL + 4, y - 16);
   }
 
-  const slot = plotW / series.length;
-  const bw = Math.max(4, slot * 0.74);
-  const gap = 3.2;
-  series.forEach((s, i) => {
-    const x = plotL + i * slot + (slot - bw) / 2;
-    const segs = [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, "#DADCE0"]].filter(z => z[0] > 0);
-    let acc = 0;
-    segs.forEach(([v, col], k) => {
-      const yb = plotB - (acc / yMax) * plotH;
-      const yt = plotB - ((acc + v) / yMax) * plotH;
-      let h = yb - yt;
-      if (k > 0 && h > gap + 2) h -= gap;
-      if (h > 1) { ctx.fillStyle = col; ctx.fillRect(x, yt, bw, h); }
-      acc += v;
+  const slot = plotW / Math.max(1, series.length);
+  const xAt = i => plotL + i * slot + slot / 2;
+  const yAt = v => plotB - (v / yMax) * plotH;
+
+  if (state.chart === "bar") {
+    const bw = Math.max(4, slot * 0.74);
+    const gap = 3.2;
+    series.forEach((s, i) => {
+      const x = plotL + i * slot + (slot - bw) / 2;
+      const segs = state.mode === "decision"
+        ? [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, "#DADCE0"]]
+        : DATA.agents.map(a => [s.perAgent[a] || 0, AGENT_COLORS[a]]);
+      let acc = 0;
+      segs.filter(z => z[0] > 0).forEach(([v, col], k) => {
+        const yb = yAt(acc), yt = yAt(acc + v);
+        let h = yb - yt;
+        if (k > 0 && h > gap + 2) h -= gap;
+        if (h > 1) { ctx.fillStyle = col; ctx.fillRect(x, yt, bw, h); }
+        acc += v;
+      });
     });
-  });
+  } else {
+    const isSm = state.chart === "smoothed";
+    if (state.mode === "decision") {
+      // Faint raw backdrop when smoothed
+      if (isSm) {
+        ctx.strokeStyle = "rgba(26,115,232,0.22)";
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        series.forEach((s, i) => { const x = xAt(i), y = yAt(s.tot); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+        ctx.stroke();
+      }
+      const mainVals = isSm ? smoothTot : series.map(s => s.tot);
+      const pts = mainVals.map((v, i) => [xAt(i), yAt(v)]);
+      // Area fill
+      ctx.save();
+      if (isSm) drawMonotoneCanvas(ctx, pts);
+      else {
+        ctx.beginPath();
+        pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      }
+      ctx.lineTo(pts[pts.length - 1][0], plotB);
+      ctx.lineTo(pts[0][0], plotB);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, plotT, 0, plotB);
+      grad.addColorStop(0, "rgba(26,115,232,0.22)");
+      grad.addColorStop(1, "rgba(26,115,232,0.01)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.restore();
+
+      // Secondary curves: went_against & agreed
+      const waVals = isSm ? rollingMean(series.map(s => s.wa), smoothWin) : series.map(s => s.wa);
+      const agVals = isSm ? rollingMean(series.map(s => s.ag), smoothWin) : series.map(s => s.ag);
+      [[waVals, DECISION_LINE_COLORS.went_against], [agVals, DECISION_LINE_COLORS.agreed]].forEach(([vals, col]) => {
+        const sPts = vals.map((v, i) => [xAt(i), yAt(v)]);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 4.2;
+        if (isSm) drawMonotoneCanvas(ctx, sPts);
+        else { ctx.beginPath(); sPts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); }
+        ctx.stroke();
+      });
+
+      // Primary total curve
+      ctx.strokeStyle = DECISION_LINE_COLORS.total;
+      ctx.lineWidth = 6.5;
+      if (isSm) drawMonotoneCanvas(ctx, pts);
+      else { ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); }
+      ctx.stroke();
+    } else {
+      DATA.agents.forEach(a => {
+        const raw = series.map(s => s.perAgent[a] || 0);
+        if (raw.every(v => v === 0)) return;
+        const vals = isSm ? rollingMean(raw, smoothWin) : raw;
+        const pts = vals.map((v, i) => [xAt(i), yAt(v)]);
+        ctx.strokeStyle = AGENT_COLORS[a];
+        ctx.lineWidth = 5.5;
+        if (isSm) drawMonotoneCanvas(ctx, pts);
+        else { ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); }
+        ctx.stroke();
+      });
+    }
+  }
 
   const tickN = Math.min(5, series.length);
   const stepI = Math.max(1, Math.floor((series.length - 1) / Math.max(1, tickN - 1)));
   ctx.fillStyle = "#5F6368";
-  ctx.font = "400 37px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+  ctx.font = "400 36px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
   ctx.textAlign = "center";
   for (let i = 0; i < series.length; i += stepI) {
     if (i > series.length - 1 - stepI * 0.4 && i !== series.length - 1) continue;
-    ctx.fillText(fmtDate(series[i].d), plotL + i * slot + slot / 2, plotB + 60);
+    ctx.fillText(fmtDate(series[i].d), xAt(i), plotB + 60);
   }
   ctx.textAlign = "right";
   ctx.fillText(fmtDate(series[series.length - 1].d), plotR, plotB + 60);
   ctx.textAlign = "left";
 
-  const totNR = series.reduce((a,b)=>a+b.nr,0), totWA = series.reduce((a,b)=>a+b.wa,0), totAG = series.reduce((a,b)=>a+b.ag,0);
-  const totE = totNR + totWA + totAG, act = series.filter(s=>s.tot>0).length;
-  const recT = totWA + totAG, agP = recT ? Math.round(100*totAG/recT) : 0;
+  const totDec = series.reduce((a, b) => a + b.cntTot, 0);
+  const totVal = series.reduce((a, b) => a + b.tot, 0);
+  const act = series.filter(s => s.cntTot > 0).length;
   ctx.fillStyle = "#80868B";
-  ctx.font = "400 27px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
-  ctx.fillText(`${totE.toLocaleString()} effective decisions (${act} active days)  ·  No rec ${(100*totNR/Math.max(1,totE)).toFixed(1)}%  ·  Against ${totWA}  ·  Agreed ${totAG} (${agP}% of recs)`, 124, 1940);
+  ctx.font = "400 26px -apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif";
+  const footer = isTok
+    ? `${totVal.toLocaleString()} decision tokens across ${totDec.toLocaleString()} decisions (${act} active days)  ·  Avg ${totDec ? Math.round(totVal / totDec) : 0} tok/decision`
+    : `${totDec.toLocaleString()} effective decisions (${act} active days)  ·  ${series.reduce((a,b)=>a+b.tokTot,0).toLocaleString()} total tokens  ·  Avg ${totDec ? Math.round(series.reduce((a,b)=>a+b.tokTot,0)/totDec) : 0} tok/dec`;
+  ctx.fillText(footer, 124, 1938);
 
   const a = document.createElement("a");
-  a.download = `daily-effective-decisions-${state.agent.toLowerCase().replace(/\s+/g,'-')}-${state.range}.png`;
+  a.download = `agent-decisions-${state.metric}-${state.chart}-${state.agent.toLowerCase().replace(/\s+/g,'-')}-${state.range}.png`;
   a.href = c.toDataURL("image/png");
   a.click();
 }
@@ -384,85 +890,126 @@ function export4x5Png() {
 function renderHud() {
   document.body.classList.add("hud-mode");
   const t = DATA.today_summary;
+  const isTok = state.hudMetric === "tokens";
+  const src = isTok ? (DATA.daily_tokens || DATA.daily) : DATA.daily;
+
   const last14 = DATA.days.slice(-14).map(d => {
-    let nr=0, wa=0, ag=0;
-    for (const a of DATA.agents) { const c = DATA.daily[d][a]; nr+=c[0]; wa+=c[1]; ag+=c[2]; }
-    return { d, nr, wa, ag, tot: nr+wa+ag };
+    let nr = 0, wa = 0, ag = 0, cnt = 0, tok = 0;
+    for (const a of DATA.agents) {
+      const c = src[d][a]; nr += c[0]; wa += c[1]; ag += c[2];
+      const cc = DATA.daily[d][a], ct = (DATA.daily_tokens || DATA.daily)[d][a];
+      cnt += cc[0] + cc[1] + cc[2];
+      tok += ct[0] + ct[1] + ct[2];
+    }
+    return { d, nr, wa, ag, tot: nr + wa + ag, cnt, tok };
   });
-  let totalAll = 0, activeAll = 0, agAll = 0, waAll = 0;
+
+  let totalAll = 0, totalTokAll = 0, activeAll = 0, agAll = 0, waAll = 0;
   for (const d of DATA.days) {
     let dayT = 0;
-    for (const a of DATA.agents) { const c = DATA.daily[d][a]; dayT += c[0]+c[1]+c[2]; waAll += c[1]; agAll += c[2]; }
+    for (const a of DATA.agents) {
+      const c = DATA.daily[d][a], ct = (DATA.daily_tokens || DATA.daily)[d][a];
+      dayT += c[0] + c[1] + c[2];
+      totalTokAll += ct[0] + ct[1] + ct[2];
+      waAll += c[1]; agAll += c[2];
+    }
     if (dayT > 0) activeAll++;
     totalAll += dayT;
   }
   const avgAll = activeAll ? (totalAll / activeAll).toFixed(1) : "0.0";
-  const max14 = Math.max(10, ...last14.map(s => s.tot));
+  const max14 = Math.max(isTok ? 100 : 10, ...last14.map(s => s.tot));
 
-  const W = 310, H = 74, padB = 14, padT = 4, plotH = H - padB - padT;
+  const W = 310, H = 74, padB = 14, padT = 5, plotH = H - padB - padT;
   const slot = W / Math.max(1, last14.length), bw = Math.max(6, Math.min(20, slot * 0.68));
-  let bars = "";
-  last14.forEach((s, i) => {
-    const x = i * slot + (slot - bw) / 2;
-    const segs = [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, DECISION_COLORS.agreed]].filter(z => z[0] > 0);
-    let acc = 0;
-    segs.forEach(([v, col]) => {
-      const yb = padT + plotH - (acc / max14) * plotH;
-      const yt = padT + plotH - ((acc + v) / max14) * plotH;
-      bars += `<rect x="${x.toFixed(1)}" y="${yt.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, yb-yt).toFixed(1)}" rx="1.2" fill="${col}"/>`;
-      acc += v;
+  let chartSvg = "";
+
+  if (!state.hudSmooth) {
+    last14.forEach((s, i) => {
+      const x = i * slot + (slot - bw) / 2;
+      const segs = [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, DECISION_COLORS.agreed]].filter(z => z[0] > 0);
+      let acc = 0;
+      segs.forEach(([v, col]) => {
+        const yb = padT + plotH - (acc / max14) * plotH;
+        const yt = padT + plotH - ((acc + v) / max14) * plotH;
+        chartSvg += `<rect x="${x.toFixed(1)}" y="${yt.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, yb - yt).toFixed(1)}" rx="1.2" fill="${col}"/>`;
+        acc += v;
+      });
     });
-    if (i === 0) {
-      bars += `<text x="2" y="${H - 1}" text-anchor="start" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
-    } else if (i === Math.floor(last14.length / 2) && last14.length > 4) {
-      bars += `<text x="${(x + bw/2).toFixed(1)}" y="${H - 1}" text-anchor="middle" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
-    } else if (i === last14.length - 1 && last14.length > 1) {
-      bars += `<text x="${W - 2}" y="${H - 1}" text-anchor="end" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
-    }
-    bars += `<rect class="hud-hit" data-i="${i}" x="${(i*slot).toFixed(1)}" y="0" width="${slot.toFixed(1)}" height="${H}" fill="transparent"/>`;
+  } else {
+    const rawPts = last14.map((s, i) => [i * slot + slot / 2, padT + plotH - (s.tot / max14) * plotH]);
+    const smVals = rollingMean(last14.map(s => s.tot), 4);
+    const smPts = smVals.map((v, i) => [i * slot + slot / 2, padT + plotH - (v / max14) * plotH]);
+    const rawD = rawPts.map((p, i) => `${i ? "L" : "M"} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
+    const smD = monotoneSplinePath(smPts);
+    const areaD = `${smD} L ${smPts[smPts.length - 1][0].toFixed(1)} ${padT + plotH} L ${smPts[0][0].toFixed(1)} ${padT + plotH} Z`;
+    chartSvg += `<path d="${areaD}" fill="rgba(26,115,232,0.16)"/>`;
+    chartSvg += `<path d="${rawD}" fill="none" stroke="rgba(26,115,232,0.28)" stroke-width="1.2" stroke-dasharray="2,2"/>`;
+    chartSvg += `<path d="${smD}" fill="none" stroke="#1A73E8" stroke-width="2.2" stroke-linecap="round"/>`;
+  }
+
+  last14.forEach((s, i) => {
+    const cx = i * slot + slot / 2;
+    if (i === 0) chartSvg += `<text x="2" y="${H - 1}" text-anchor="start" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
+    else if (i === Math.floor(last14.length / 2) && last14.length > 4) chartSvg += `<text x="${cx.toFixed(1)}" y="${H - 1}" text-anchor="middle" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
+    else if (i === last14.length - 1 && last14.length > 1) chartSvg += `<text x="${W - 2}" y="${H - 1}" text-anchor="end" font-size="8.5" fill="var(--sub)">${fmtDate(s.d)}</text>`;
+    chartSvg += `<rect class="hud-hit" data-i="${i}" x="${(i * slot).toFixed(1)}" y="0" width="${slot.toFixed(1)}" height="${H}" fill="transparent"/>`;
   });
 
   const pills = DATA.agents.map(a => {
     let totA = 0;
-    for (const d of DATA.days) { const c = DATA.daily[d][a]; totA += c[0]+c[1]+c[2]; }
-    const tdA = t.by_agent[a] || 0;
+    for (const d of DATA.days) { const c = src[d][a]; totA += c[0] + c[1] + c[2]; }
+    const tdA = isTok ? ((t.tokens_by_agent && t.tokens_by_agent[a]) || 0) : (t.by_agent[a] || 0);
     return `<div class="hud-pill">
       <div class="hud-pill-name"><span class="dot" style="background:${AGENT_COLORS[a]};width:6px;height:6px;flex-shrink:0"></span>${AGENT_SHORT[a]}</div>
-      <div class="hud-pill-val">${tdA}<span class="hud-pill-sub">${totA.toLocaleString()} tot</span></div>
+      <div class="hud-pill-val">${isTok ? fmtCompact(tdA) : tdA}<span class="hud-pill-sub">${fmtCompact(totA)} tot</span></div>
     </div>`;
   }).join("");
+
+  const todayBig = isTok ? fmtCompact(t.tokens || 0) : String(t.eff);
+  const todayLbl = isTok ? `tok today (${t.eff} dec)` : `today · ${fmtCompact(t.tokens || 0)} tok`;
 
   document.getElementById("root").innerHTML = `<div class="hud">
     <div class="hud-top">
       <div class="hud-big">
-        <span class="hud-num">${t.eff}</span>
-        <span class="hud-lbl">decisions today</span>
+        <span class="hud-num">${todayBig}</span>
+        <span class="hud-lbl">${todayLbl}</span>
       </div>
       <div class="hud-btns">
+        <button class="hud-btn ${isTok ? 'on' : ''}" id="hud-metric-btn" title="Toggle Decisions vs Tokens">${isTok ? 'tok' : '#'}</button>
+        <button class="hud-btn ${state.hudSmooth ? 'on' : ''}" id="hud-chart-btn" title="Toggle Bar vs Smoothed Line">${state.hudSmooth ? '∿' : '▊'}</button>
         <button class="hud-btn" id="refresh-btn" onclick="triggerRefresh()" title="Sync transcripts">↻</button>
         <button class="hud-btn" onclick="window.open('/','_blank')" title="Open full dashboard">↗</button>
       </div>
     </div>
     <div class="hud-meta">
-      <span>All-time: <b>${totalAll.toLocaleString()}</b> (${avgAll}/d)</span>
-      <span>Agree: <b>${(waAll+agAll) ? Math.round(100*agAll/(waAll+agAll)) : 0}%</b></span>
+      <span>All: <b>${totalAll.toLocaleString()}</b> (${avgAll}/d) · <b>${fmtCompact(totalTokAll)}</b> tok</span>
+      <span>Agree: <b>${(waAll + agAll) ? Math.round(100 * agAll / (waAll + agAll)) : 0}%</b></span>
     </div>
     <div class="hud-chart">
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">${bars}</svg>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">${chartSvg}</svg>
     </div>
     <div class="hud-agents">${pills}</div>
   </div>`;
+
+  document.getElementById("hud-metric-btn").onclick = () => {
+    state.hudMetric = state.hudMetric === "decisions" ? "tokens" : "decisions";
+    renderHud();
+  };
+  document.getElementById("hud-chart-btn").onclick = () => {
+    state.hudSmooth = !state.hudSmooth;
+    renderHud();
+  };
 
   const tt = document.getElementById("tooltip");
   document.querySelectorAll(".hud-hit").forEach(el => {
     el.addEventListener("mousemove", e => {
       const s = last14[Number(el.dataset.i)];
-      tt.innerHTML = `<div class="tt-date">${s.d} · ${s.tot}</div>
-        <div class="tt-row"><span>No rec</span><span>${s.nr}</span></div>
-        <div class="tt-row"><span>Against</span><span>${s.wa}</span></div>
-        <div class="tt-row"><span>Agreed</span><span>${s.ag}</span></div>`;
+      tt.innerHTML = `<div class="tt-date">${s.d}</div>
+        <div class="tt-row"><span>Decisions</span><span>${s.cnt}</span></div>
+        <div class="tt-row"><span>Tokens</span><span>${s.tok.toLocaleString()}</span></div>
+        <div class="tt-row"><span>Avg tok/dec</span><span>${s.cnt ? Math.round(s.tok / s.cnt) : 0}</span></div>`;
       tt.style.display = "block";
-      tt.style.left = Math.min(window.innerWidth - 150, e.clientX + 10) + "px";
+      tt.style.left = Math.min(window.innerWidth - 160, e.clientX + 10) + "px";
       tt.style.top = Math.max(6, e.clientY - 75) + "px";
     });
     el.addEventListener("mouseleave", () => tt.style.display = "none");
@@ -470,61 +1017,139 @@ function renderHud() {
 }
 
 function renderFull() {
-  const days = getVisibleDays();
+  const { startIdx, days } = getVisibleDaysWithRange();
   const selAgents = state.agent === "ALL" ? DATA.agents : [state.agent];
+  const isTok = state.metric !== "decisions";
+  const series = buildSeries(days, state.metric, selAgents);
+  const insights = computeInsights(startIdx, days);
 
-  let sumNR=0, sumWA=0, sumAG=0, sumSk=0, activeDays=0, peakV=0, peakD="";
-  const series = days.map(d => {
-    let nr=0, wa=0, ag=0, sk=0;
-    const perAgent = {};
+  // Totals in decisions & tokens
+  let sumNR = 0, sumWA = 0, sumAG = 0, sumSk = 0, activeDays = 0;
+  let peakVal = 0, peakDate = "";
+  let tokTotal = 0, tokCapTotal = 0;
+  for (const d of days) {
+    let dayEff = 0;
     for (const a of selAgents) {
-      const [c0,c1,c2,c3] = DATA.daily[d][a];
-      nr+=c0; wa+=c1; ag+=c2; sk+=c3;
-      perAgent[a] = c0+c1+c2;
+      const c = DATA.daily[d][a];
+      sumNR += c[0]; sumWA += c[1]; sumAG += c[2]; sumSk += c[3];
+      dayEff += c[0] + c[1] + c[2];
+      const ct = (DATA.daily_tokens || DATA.daily)[d][a];
+      const cp = (DATA.daily_tokens_cap || ct)[d][a];
+      tokTotal += ct[0] + ct[1] + ct[2];
+      tokCapTotal += cp[0] + cp[1] + cp[2];
     }
-    const tot = nr+wa+ag;
-    sumNR+=nr; sumWA+=wa; sumAG+=ag; sumSk+=sk;
-    if (tot > 0) activeDays++;
-    if (tot > peakV) { peakV = tot; peakD = d; }
-    return { d, nr, wa, ag, sk, tot, perAgent };
-  });
+    if (dayEff > 0) activeDays++;
+  }
+  series.forEach(s => { if (s.tot > peakVal) { peakVal = s.tot; peakDate = s.d; } });
 
-  const eff = sumNR+sumWA+sumAG, raw = eff+sumSk, recT = sumWA+sumAG;
-  const agreePct = recT ? (100*sumAG/recT).toFixed(1) : "—";
-  const avgAct = activeDays ? (eff/activeDays).toFixed(1) : "0.0";
+  const eff = sumNR + sumWA + sumAG;
+  const raw = eff + sumSk;
+  const recT = sumWA + sumAG;
+  const agreePct = recT ? (100 * sumAG / recT).toFixed(1) : "—";
+  const activeTok = state.metric === "tokens_cap" ? tokCapTotal : tokTotal;
+  const avgActDec = activeDays ? (eff / activeDays).toFixed(1) : "0.0";
+  const avgActTok = activeDays ? Math.round(activeTok / activeDays) : 0;
+  const avgTokPerDec = eff ? Math.round(activeTok / eff) : 0;
+  const nonMicroCnt = insights.totalEff - insights.tiers[0].count;
+  const nonMicroPct = insights.totalEff ? (100 * nonMicroCnt / insights.totalEff).toFixed(1) : "0.0";
+  const deepTokPct = insights.totalTok ? (100 * insights.tiers[3].tokens / insights.totalTok).toFixed(1) : "0.0";
   const t = DATA.today_summary;
   const yr = days[days.length - 1].slice(0, 4);
 
-  const W = 960, H = 310, padL = 40, padR = 12, padT = 18, padB = 28;
+  // ===== MAIN CHART SVG =====
+  const W = 980, H = 315, padL = 48, padR = 14, padT = 18, padB = 28;
   const plotW = W - padL - padR, plotH = H - padT - padB;
-  const maxVal = Math.max(10, ...series.map(s => s.tot));
-  const niceStep = maxVal <= 20 ? 5 : maxVal <= 60 ? 10 : maxVal <= 120 ? 20 : 30;
-  const yMax = Math.ceil(maxVal / niceStep) * niceStep;
+  const smoothWin = series.length <= 16 ? 5 : 7;
+  const smoothTot = rollingMean(series.map(s => s.tot), smoothWin);
 
-  let svg = `<svg class="bar-svg" viewBox="0 0 ${W} ${H}">`;
-  for (let yv = 0; yv <= yMax; yv += niceStep) {
-    const y = padT + plotH - (yv / yMax) * plotH;
-    svg += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="${yv===0?'var(--axis)':'var(--grid)'}" stroke-width="${yv===0?1.6:1}"/>`;
-    svg += `<text x="2" y="${y-3}" font-size="11" fill="var(--sub)">${yv}</text>`;
+  let maxVal;
+  if (state.chart === "smoothed" && state.mode === "agent") {
+    maxVal = Math.max(5, ...DATA.agents.flatMap(a => rollingMean(series.map(s => s.perAgent[a] || 0), smoothWin)));
+  } else if (state.chart === "smoothed") {
+    maxVal = Math.max(5, ...series.map(s => s.tot), ...smoothTot);
+  } else if (state.chart === "line" && state.mode === "agent") {
+    maxVal = Math.max(5, ...series.flatMap(s => DATA.agents.map(a => s.perAgent[a] || 0)));
+  } else {
+    maxVal = Math.max(5, ...series.map(s => s.tot));
   }
+  const { step: niceStep, yMax } = niceAxis(maxVal);
 
   const slot = plotW / Math.max(1, series.length);
-  const bw = Math.max(2.5, Math.min(20, slot * 0.72));
-  series.forEach((s, i) => {
-    const x = padL + i * slot + (slot - bw) / 2;
-    const segs = state.mode === "decision"
-      ? [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, DECISION_COLORS.agreed]]
-      : DATA.agents.map(a => [s.perAgent[a] || 0, AGENT_COLORS[a]]);
-    let acc = 0;
-    segs.filter(z => z[0] > 0).forEach(([v, col], k) => {
-      const yb = padT + plotH - (acc / yMax) * plotH;
-      const yt = padT + plotH - ((acc + v) / yMax) * plotH;
-      let h = yb - yt;
-      if (k > 0 && h > 2) h -= 1;
-      if (h > 0.3) svg += `<rect x="${x.toFixed(2)}" y="${yt.toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" fill="${col}"/>`;
-      acc += v;
+  const xAt = i => padL + i * slot + slot / 2;
+  const yAt = v => padT + plotH - (v / yMax) * plotH;
+
+  let svg = `<svg class="bar-svg" viewBox="0 0 ${W} ${H}">
+    <defs>
+      <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#1A73E8" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#1A73E8" stop-opacity="0.01"/>
+      </linearGradient>
+    </defs>`;
+
+  for (let yv = 0; yv <= yMax; yv += niceStep) {
+    const y = yAt(yv);
+    svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${yv === 0 ? 'var(--axis)' : 'var(--grid)'}" stroke-width="${yv === 0 ? 1.5 : 1}"/>`;
+    svg += `<text x="2" y="${(y - 3).toFixed(1)}" font-size="11" fill="var(--sub)">${isTok ? fmtCompact(yv) : yv}</text>`;
+  }
+
+  if (state.chart === "bar") {
+    const bw = Math.max(2.5, Math.min(20, slot * 0.72));
+    series.forEach((s, i) => {
+      const x = padL + i * slot + (slot - bw) / 2;
+      const segs = state.mode === "decision"
+        ? [[s.nr, DECISION_COLORS.no_rec], [s.wa, DECISION_COLORS.went_against], [s.ag, DECISION_COLORS.agreed]]
+        : DATA.agents.map(a => [s.perAgent[a] || 0, AGENT_COLORS[a]]);
+      let acc = 0;
+      segs.filter(z => z[0] > 0).forEach(([v, col], k) => {
+        const yb = yAt(acc), yt = yAt(acc + v);
+        let h = yb - yt;
+        if (k > 0 && h > 2) h -= 1;
+        if (h > 0.3) svg += `<rect x="${x.toFixed(2)}" y="${yt.toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" fill="${col}"/>`;
+        acc += v;
+      });
     });
-    svg += `<rect class="bar-hit" data-idx="${i}" x="${(padL+i*slot).toFixed(2)}" y="${padT}" width="${slot.toFixed(2)}" height="${plotH}" fill="transparent" style="cursor:pointer"/>`;
+  } else {
+    const isSm = state.chart === "smoothed";
+    if (state.mode === "decision") {
+      if (isSm) {
+        const rawD = series.map((s, i) => `${i ? "L" : "M"} ${xAt(i).toFixed(2)} ${yAt(s.tot).toFixed(2)}`).join(" ");
+        svg += `<path d="${rawD}" fill="none" stroke="rgba(26,115,232,0.22)" stroke-width="1.3" stroke-dasharray="3,2"/>`;
+      }
+      const mainVals = isSm ? smoothTot : series.map(s => s.tot);
+      const pts = mainVals.map((v, i) => [xAt(i), yAt(v)]);
+      const mainPath = isSm ? monotoneSplinePath(pts) : pts.map((p, i) => `${i ? "L" : "M"} ${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(" ");
+      const areaPath = `${mainPath} L ${pts[pts.length - 1][0].toFixed(2)} ${(padT + plotH).toFixed(2)} L ${pts[0][0].toFixed(2)} ${(padT + plotH).toFixed(2)} Z`;
+      svg += `<path d="${areaPath}" fill="url(#areaGrad)"/>`;
+
+      // Component lines: went_against & agreed
+      const waVals = isSm ? rollingMean(series.map(s => s.wa), smoothWin) : series.map(s => s.wa);
+      const agVals = isSm ? rollingMean(series.map(s => s.ag), smoothWin) : series.map(s => s.ag);
+      [[waVals, DECISION_LINE_COLORS.went_against], [agVals, DECISION_LINE_COLORS.agreed]].forEach(([vals, col]) => {
+        const cPts = vals.map((v, i) => [xAt(i), yAt(v)]);
+        const cD = isSm ? monotoneSplinePath(cPts) : cPts.map((p, i) => `${i ? "L" : "M"} ${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(" ");
+        svg += `<path d="${cD}" fill="none" stroke="${col}" stroke-width="1.7" opacity="0.88" stroke-linecap="round"/>`;
+      });
+
+      svg += `<path d="${mainPath}" fill="none" stroke="${DECISION_LINE_COLORS.total}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`;
+      if (!isSm && series.length <= 35) {
+        pts.forEach(p => { svg += `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.7" fill="${DECISION_LINE_COLORS.total}"/>`; });
+      }
+    } else {
+      DATA.agents.forEach(a => {
+        const rawV = series.map(s => s.perAgent[a] || 0);
+        if (rawV.every(v => v === 0)) return;
+        const vals = isSm ? rollingMean(rawV, smoothWin) : rawV;
+        const pts = vals.map((v, i) => [xAt(i), yAt(v)]);
+        const dPath = isSm ? monotoneSplinePath(pts) : pts.map((p, i) => `${i ? "L" : "M"} ${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(" ");
+        svg += `<path d="${dPath}" fill="none" stroke="${AGENT_COLORS[a]}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+      });
+    }
+  }
+
+  // Hover vertical guide + invisible hit zones
+  svg += `<line id="hover-guide" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--sub)" stroke-width="1" stroke-dasharray="3,3" opacity="0"/>`;
+  series.forEach((s, i) => {
+    svg += `<rect class="bar-hit" data-idx="${i}" x="${(padL + i * slot).toFixed(2)}" y="${padT}" width="${slot.toFixed(2)}" height="${plotH}" fill="transparent" style="cursor:pointer"/>`;
   });
 
   const tickCount = Math.min(7, Math.max(2, Math.floor(series.length / 18) + 2));
@@ -536,63 +1161,190 @@ function renderFull() {
     ticks.push(series.length - 1);
   }
   ticks.forEach(i => {
-    const cx = padL + i * slot + slot / 2;
-    svg += `<text x="${cx.toFixed(1)}" y="${H-6}" text-anchor="middle" font-size="11" fill="var(--sub)">${fmtDate(series[i].d)}</text>`;
+    svg += `<text x="${xAt(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--sub)">${fmtDate(series[i].d)}</text>`;
   });
   svg += `</svg>`;
 
   const legendHtml = state.mode === "decision"
-    ? `<span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.no_rec}"></span>No agent recommendation</span>
-       <span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.went_against}"></span>Went against the agent</span>
-       <span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.agreed}"></span>Agreed with the agent</span>`
-    : DATA.agents.map(a => `<span class="legend-item"><span class="swatch" style="background:${AGENT_COLORS[a]}"></span>${a}</span>`).join("");
+    ? (state.chart === "bar"
+      ? `<span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.no_rec}"></span>No agent recommendation</span>
+         <span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.went_against}"></span>Went against the agent</span>
+         <span class="legend-item"><span class="swatch" style="background:${DECISION_COLORS.agreed}"></span>Agreed with the agent</span>`
+      : `<span class="legend-item"><span class="swatch-line" style="background:${DECISION_LINE_COLORS.total}"></span>${state.chart === "smoothed" ? smoothWin + "d Smoothed Total" : "Daily Total"}</span>
+         <span class="legend-item"><span class="swatch-line" style="background:${DECISION_LINE_COLORS.went_against}"></span>Went against</span>
+         <span class="legend-item"><span class="swatch-line" style="background:${DECISION_LINE_COLORS.agreed}"></span>Agreed</span>
+         ${state.chart === "smoothed" ? '<span class="legend-item"><span class="swatch-line" style="background:rgba(26,115,232,0.32)"></span>Raw daily</span>' : ''}`)
+    : DATA.agents.map(a => `<span class="legend-item"><span class="${state.chart === 'bar' ? 'swatch' : 'swatch-line'}" style="background:${AGENT_COLORS[a]}"></span>${a}</span>`).join("");
 
-  let tRows = [], g = { raw:0, eff:0, nr:0, wa:0, ag:0 }, gDays = new Set();
+  const chartNote = state.chart === "smoothed"
+    ? `${smoothWin}-day rolling average · monotone cubic spline`
+    : state.chart === "line"
+      ? "Daily trajectory"
+      : "Daily stacked bars";
+
+  // ===== INSIGHT CARD 1: DECISION DEPTH & OUTCOME DENSITY =====
+  const tierHtml = insights.tiers.map(tr => {
+    const pctDec = insights.totalEff ? (100 * tr.count / insights.totalEff) : 0;
+    const pctTok = insights.totalTok ? (100 * tr.tokens / insights.totalTok) : 0;
+    return `<div class="tier-row">
+      <div class="tier-name">${tr.label}</div>
+      <div class="tier-bars">
+        <div class="tier-track" title="${pctDec.toFixed(1)}% of decisions"><div class="tier-fill" style="width:${pctDec.toFixed(1)}%;background:${tr.color};opacity:0.45"></div></div>
+        <div class="tier-track" title="${pctTok.toFixed(1)}% of tokens"><div class="tier-fill" style="width:${pctTok.toFixed(1)}%;background:${tr.color}"></div></div>
+      </div>
+      <div class="tier-nums">${pctDec.toFixed(0)}% dec · <b>${pctTok > 0 && pctTok < 1 ? pctTok.toFixed(1) : pctTok.toFixed(0)}% tok</b></div>
+    </div>`;
+  }).join("");
+
+  const outcomeLabels = [
+    ["Went against", 1, "#2563eb"],
+    ["No rec", 0, "#1A73E8"],
+    ["Agreed", 2, "#6b7280"],
+    ["Skipped", 3, "#9ca3af"],
+  ];
+  const outcomeHtml = outcomeLabels.map(([lbl, idx, col]) => {
+    const arr = insights.outcomeToks[idx];
+    const med = medianOf(arr);
+    const avg = arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+    return `<div class="outcome-box">
+      <div class="outcome-lbl" style="color:${col}">${lbl}</div>
+      <div class="outcome-val">${med} <span style="font-size:10px;font-weight:500;color:var(--sub)">med</span></div>
+      <div class="outcome-sub">avg ${avg} tok · n=${arr.length}</div>
+    </div>`;
+  }).join("");
+
+  // ===== INSIGHT CARD 2: 24-HOUR CIRCADIAN PROFILE =====
+  const hrVals = insights.byHour.map(h => isTok ? h.tokens : h.count);
+  const maxHr = Math.max(1, ...hrVals);
+  const HW = 440, HH = 128, hPadB = 18, hPlotH = HH - hPadB - 8;
+  const hSlot = HW / 24, hBw = hSlot * 0.72;
+  let hrSvg = `<svg viewBox="0 0 ${HW} ${HH}" style="width:100%;height:auto;display:block">`;
+  for (let h = 0; h < 24; h++) {
+    const v = hrVals[h];
+    const bh = Math.max(v > 0 ? 2 : 0, (v / maxHr) * hPlotH);
+    const x = h * hSlot + (hSlot - hBw) / 2;
+    const y = 8 + hPlotH - bh;
+    const isNight = (h >= 22 || h <= 3);
+    const isPeak = h === insights.peakHour;
+    const col = isPeak ? "#1A73E8" : isNight ? "#8B5CF6" : "#60A5FA";
+    hrSvg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${hBw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${col}" opacity="${isPeak ? 1 : 0.78}"/>`;
+    if (h % 3 === 0) {
+      hrSvg += `<text x="${(x + hBw / 2).toFixed(1)}" y="${HH - 3}" text-anchor="middle" font-size="9.5" fill="var(--sub)">${String(h).padStart(2, "0")}</text>`;
+    }
+    hrSvg += `<rect class="hr-hit" data-hr="${h}" x="${(h * hSlot).toFixed(1)}" y="0" width="${hSlot.toFixed(1)}" height="${HH}" fill="transparent"/>`;
+  }
+  hrSvg += `</svg>`;
+  const nightPct = insights.totalEff ? (100 * insights.nightCount / insights.totalEff).toFixed(1) : "0.0";
+
+  // ===== INSIGHT CARD 3: DAY-OF-WEEK & CHANNELS =====
+  const dowVals = insights.byDow.map(d => isTok ? d.tokens : d.count);
+  const maxDow = Math.max(1, ...dowVals);
+  const DW = 440, DH = 96, dPadB = 18, dPlotH = DH - dPadB - 10;
+  const dSlot = DW / 7, dBw = dSlot * 0.56;
+  let dowSvg = `<svg viewBox="0 0 ${DW} ${DH}" style="width:100%;height:auto;display:block">`;
+  for (let i = 0; i < 7; i++) {
+    const v = dowVals[i];
+    const bh = Math.max(v > 0 ? 2 : 0, (v / maxDow) * dPlotH);
+    const x = i * dSlot + (dSlot - dBw) / 2;
+    const y = 10 + dPlotH - bh;
+    const isWknd = i >= 5;
+    dowSvg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${dBw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${isWknd ? '#10A37F' : '#1A73E8'}" opacity="0.82"/>`;
+    dowSvg += `<text x="${(x + dBw / 2).toFixed(1)}" y="${DH - 3}" text-anchor="middle" font-size="10" fill="var(--sub)">${DOW_LABELS[i]}</text>`;
+    dowSvg += `<rect class="dow-hit" data-dow="${i}" x="${(i * dSlot).toFixed(1)}" y="0" width="${dSlot.toFixed(1)}" height="${DH}" fill="transparent"/>`;
+  }
+  dowSvg += `</svg>`;
+
+  const wkdayCnt = insights.byDow.slice(0, 5).reduce((a, b) => a + b.count, 0);
+  const wkndCnt = insights.byDow.slice(5).reduce((a, b) => a + b.count, 0);
+  const wkdayDays = insights.byDow.slice(0, 5).reduce((a, b) => a + b.activeDays.size, 0);
+  const wkndDays = insights.byDow.slice(5).reduce((a, b) => a + b.activeDays.size, 0);
+
+  const chanEntries = Object.entries(insights.byChan).sort((a, b) => b[1].count - a[1].count);
+  const chanBarHtml = chanEntries.map(([k, v]) => {
+    const pct = insights.totalEff ? (100 * v.count / insights.totalEff) : 0;
+    return `<span style="width:${pct.toFixed(2)}%;background:${CHAN_COLORS[k] || '#64748B'}" title="${CHAN_LABELS[k] || k}: ${v.count}"></span>`;
+  }).join("");
+  const chanLegHtml = chanEntries.map(([k, v]) => {
+    const pct = insights.totalEff ? (100 * v.count / insights.totalEff).toFixed(1) : "0.0";
+    return `<span class="legend-item"><span class="dot" style="background:${CHAN_COLORS[k] || '#64748B'};width:7px;height:7px"></span>${CHAN_LABELS[k] || k} <b>${v.count}</b> (${pct}%)</span>`;
+  }).join("");
+
+  // ===== INSIGHT CARD 4: STREAKS, SESSIONS & BENCHMARKS =====
+  const avgDecPerSess = insights.sessionCount ? (insights.totalEff / insights.sessionCount).toFixed(1) : "0.0";
+  const avgTokPerSess = insights.sessionCount ? Math.round(insights.totalTok / insights.sessionCount) : 0;
+  const bookPages = Math.round(tokTotal / 500); // ~500 tokens per standard book page
+  const multiPct = insights.activeDayCount ? Math.round(100 * insights.multiAgentDays / insights.activeDayCount) : 0;
+
+  // ===== PER-AGENT TABLE =====
+  let tRows = [], g = { raw: 0, eff: 0, nr: 0, wa: 0, ag: 0, tok: 0 }, gDays = new Set();
   for (const a of DATA.agents) {
-    let nr=0, wa=0, ag=0, sk=0, act=0, pk=0;
+    let nr = 0, wa = 0, ag = 0, sk = 0, act = 0, pk = 0, aTok = 0;
+    const aTokArr = [];
     for (const d of days) {
-      const [c0,c1,c2,c3] = DATA.daily[d][a];
-      nr+=c0; wa+=c1; ag+=c2; sk+=c3;
-      const totA = c0+c1+c2;
+      const [c0, c1, c2, c3] = DATA.daily[d][a];
+      const [t0, t1, t2] = (state.metric === "tokens_cap" ? (DATA.daily_tokens_cap || DATA.daily_tokens) : DATA.daily_tokens)[d][a];
+      nr += c0; wa += c1; ag += c2; sk += c3;
+      const totA = c0 + c1 + c2;
+      const tokA = t0 + t1 + t2;
+      aTok += tokA;
       if (totA > 0) { act++; gDays.add(d); if (totA > pk) pk = totA; }
     }
-    const effA = nr+wa+ag, rawA = effA+sk, recA = wa+ag;
-    g.raw+=rawA; g.eff+=effA; g.nr+=nr; g.wa+=wa; g.ag+=ag;
-    const agR = recA ? `${(100*ag/recA).toFixed(1)}%` : "—";
+    const ai = DATA.agents.indexOf(a);
+    for (let i = 0; i < (DATA.events || []).length; i++) {
+      const ev = DATA.events[i];
+      if (ev[0] >= startIdx && ev[3] === ai && ev[4] !== 3) {
+        aTokArr.push(state.metric === "tokens_cap" ? Math.min(ev[6], DATA.token_cap || 500) : ev[6]);
+      }
+    }
+    const effA = nr + wa + ag, rawA = effA + sk, recA = wa + ag;
+    g.raw += rawA; g.eff += effA; g.nr += nr; g.wa += wa; g.ag += ag; g.tok += aTok;
+    const agR = recA ? `${(100 * ag / recA).toFixed(1)}%` : "—";
+    const avgTokA = effA ? Math.round(aTok / effA) : 0;
+    const medTokA = medianOf(aTokArr);
     tRows.push(`<tr>
       <td><span class="pill"><span class="dot" style="background:${AGENT_COLORS[a]}"></span>${a}</span></td>
-      <td>${effA.toLocaleString()}</td><td>${rawA.toLocaleString()}</td>
+      <td>${effA.toLocaleString()}</td>
+      <td><b>${fmtCompact(aTok)}</b></td>
+      <td>${effA ? avgTokA : "—"}</td>
+      <td>${effA ? medTokA : "—"}</td>
       <td>${nr.toLocaleString()}</td><td>${wa}</td><td>${ag}</td><td>${agR}</td>
-      <td>${act}</td><td>${act?(effA/act).toFixed(1):"—"}</td><td>${pk||"—"}</td>
-      <td><span class="mini-bar"><span style="width:${effA?100*nr/effA:0}%;background:${DECISION_COLORS.no_rec}"></span><span style="width:${effA?100*wa/effA:0}%;background:${DECISION_COLORS.went_against}"></span><span style="width:${effA?100*ag/effA:0}%;background:${DECISION_COLORS.agreed}"></span></span></td>
+      <td>${act}</td><td>${act ? (effA / act).toFixed(1) : "—"}</td><td>${pk || "—"}</td>
+      <td><span class="mini-bar"><span style="width:${effA ? 100 * nr / effA : 0}%;background:${DECISION_COLORS.no_rec}"></span><span style="width:${effA ? 100 * wa / effA : 0}%;background:${DECISION_COLORS.went_against}"></span><span style="width:${effA ? 100 * ag / effA : 0}%;background:${DECISION_COLORS.agreed}"></span></span></td>
     </tr>`);
   }
   const gRec = g.wa + g.ag;
   tRows.push(`<tr>
-    <td>Total (All 4)</td><td>${g.eff.toLocaleString()}</td><td>${g.raw.toLocaleString()}</td>
-    <td>${g.nr.toLocaleString()}</td><td>${g.wa}</td><td>${g.ag}</td><td>${gRec?(100*g.ag/gRec).toFixed(1)+"%":"—"}</td>
-    <td>${gDays.size}</td><td>${gDays.size?(g.eff/gDays.size).toFixed(1):"—"}</td><td>—</td><td></td>
+    <td>Total (All 4)</td>
+    <td>${g.eff.toLocaleString()}</td>
+    <td><b>${fmtCompact(g.tok)}</b></td>
+    <td>${g.eff ? Math.round(g.tok / g.eff) : "—"}</td>
+    <td>${insights.medTok || "—"}</td>
+    <td>${g.nr.toLocaleString()}</td><td>${g.wa}</td><td>${g.ag}</td><td>${gRec ? (100 * g.ag / gRec).toFixed(1) + "%" : "—"}</td>
+    <td>${gDays.size}</td><td>${gDays.size ? (g.eff / gDays.size).toFixed(1) : "—"}</td><td>—</td><td></td>
   </tr>`);
 
-  const recentHtml = (DATA.recent || []).slice(0, 15).map(r => `
-    <div class="recent-item">
+  const recentHtml = (DATA.recent || []).slice(0, 18).map(r => {
+    const tk = r.tokens || 0;
+    const tCls = tk > 150 ? "deep" : tk > 40 ? "sub" : "";
+    return `<div class="recent-item">
       <span class="dot" style="background:${AGENT_COLORS[r.agent]};flex-shrink:0"></span>
       <span class="tag tag-${r.label}">${r.label === "no_rec" ? "No rec" : r.label === "went_against" ? "Against" : "Agreed"}</span>
-      <span class="recent-txt">${r.text.replace(/</g,"&lt;")}</span>
-      <span class="recent-ts">${r.ts.slice(5,16).replace("T"," ")}</span>
-    </div>
-  `).join("") || `<div class="empty-state" style="padding:16px">No sessions detected yet. Start using Claude Code, Codex, Antigravity, or Orca and click Refresh.</div>`;
+      <span class="tok-pill ${tCls}">${tk.toLocaleString()} tok</span>
+      <span class="recent-txt">${r.text.replace(/</g, "&lt;")}</span>
+      <span class="recent-ts">${r.ts.slice(5, 16).replace("T", " ")}</span>
+    </div>`;
+  }).join("") || `<div class="empty-state" style="padding:16px">No sessions detected yet. Start using Claude Code, Codex, Antigravity, or Orca and click Refresh.</div>`;
 
   const curTheme = document.documentElement.getAttribute("data-theme") || "light";
 
   document.getElementById("root").innerHTML = `<div class="app">
     <div class="top-bar">
       <div>
-        <div class="title">Daily effective decisions</div>
-        <div class="subtitle">${state.agent === "ALL" ? "All 4 coding agents (Desktop + CLI + Side Chats)" : state.agent} · ${fmtDate(days[0])} to ${fmtDate(days[days.length-1])}, ${yr} · 100% Local · Updated ${DATA.updated_at.slice(11,19)}</div>
+        <div class="title">${state.metric === "decisions" ? "Daily effective decisions" : state.metric === "tokens_cap" ? "Daily decision tokens (≤500 cap)" : "Daily decision tokens"}</div>
+        <div class="subtitle">${state.agent === "ALL" ? "All 4 coding agents (Desktop + CLI + Side Chats)" : state.agent} · ${fmtDate(days[0])} to ${fmtDate(days[days.length - 1])}, ${yr} · ${DATA.tz_name || "Local"} · Updated ${DATA.updated_at.slice(11, 19)}</div>
       </div>
       <div class="top-actions">
-        <span class="today-badge"><span class="live-dot"></span>Today: ${t.eff}</span>
+        <span class="today-badge"><span class="live-dot"></span>Today: ${t.eff} dec · ${fmtCompact(t.tokens || 0)} tok</span>
         <button class="btn" id="refresh-btn" onclick="triggerRefresh()">↻ Refresh</button>
         <button class="btn btn-primary" onclick="export4x5Png()">↓ Export 4:5 PNG</button>
         <button class="btn" onclick="toggleTheme()">${curTheme === "dark" ? "☀ Light" : "☾ Dark"}</button>
@@ -600,61 +1352,214 @@ function renderFull() {
     </div>
 
     <div class="controls">
-      <div class="seg-group" id="agent-filter">
-        ${["ALL", ...DATA.agents].map(a => `<button class="seg-btn ${state.agent===a?'active':''}" data-agent="${a}">${a==="ALL"?"All Agents":a}</button>`).join("")}
+      <div class="seg-group" id="metric-filter">
+        <button class="seg-btn ${state.metric === 'decisions' ? 'active' : ''}" data-metric="decisions">Decisions</button>
+        <button class="seg-btn ${state.metric === 'tokens' ? 'active' : ''}" data-metric="tokens">Decision Tokens</button>
+        <button class="seg-btn ${state.metric === 'tokens_cap' ? 'active' : ''}" data-metric="tokens_cap">Tokens (≤500 cap)</button>
       </div>
-      <div class="seg-group" id="range-filter">
-        ${[["all","All Time"],["60","60d"],["30","30d"],["14","14d"]].map(([v,l]) => `<button class="seg-btn ${state.range===v?'active':''}" data-range="${v}">${l}</button>`).join("")}
+      <div class="seg-group" id="chart-filter">
+        <button class="seg-btn ${state.chart === 'bar' ? 'active' : ''}" data-chart="bar">Bar</button>
+        <button class="seg-btn ${state.chart === 'line' ? 'active' : ''}" data-chart="line">Line</button>
+        <button class="seg-btn ${state.chart === 'smoothed' ? 'active' : ''}" data-chart="smoothed">Smoothed</button>
       </div>
       <div class="seg-group" id="mode-filter">
-        <button class="seg-btn ${state.mode==="decision"?'active':''}" data-mode="decision">Decision Split</button>
-        <button class="seg-btn ${state.mode==="agent"?'active':''}" data-mode="agent">By Agent</button>
+        <button class="seg-btn ${state.mode === 'decision' ? 'active' : ''}" data-mode="decision">Decision Split</button>
+        <button class="seg-btn ${state.mode === 'agent' ? 'active' : ''}" data-mode="agent">By Agent</button>
+      </div>
+      <div class="seg-group" id="agent-filter">
+        ${["ALL", ...DATA.agents].map(a => `<button class="seg-btn ${state.agent === a ? 'active' : ''}" data-agent="${a}">${a === "ALL" ? "All" : AGENT_SHORT[a]}</button>`).join("")}
+      </div>
+      <div class="seg-group" id="range-filter">
+        ${[["all", "All"], ["60", "60d"], ["30", "30d"], ["14", "14d"]].map(([v, l]) => `<button class="seg-btn ${state.range === v ? 'active' : ''}" data-range="${v}">${l}</button>`).join("")}
       </div>
     </div>
 
     <div class="kpis">
-      <div class="kpi"><div class="kpi-label">Effective decisions</div><div class="kpi-val">${eff.toLocaleString()}</div><div class="kpi-sub">${raw?(100*eff/raw).toFixed(1):0}% of ${raw.toLocaleString()} inputs</div></div>
-      <div class="kpi"><div class="kpi-label">Daily pace (active)</div><div class="kpi-val">${avgAct}<span style="font-size:13px;font-weight:500;opacity:0.7"> /day</span></div><div class="kpi-sub">${activeDays} active days · Peak ${peakV} (${peakD?fmtDate(peakD):"—"})</div></div>
-      <div class="kpi"><div class="kpi-label">No recommendation</div><div class="kpi-val">${eff?(100*sumNR/eff).toFixed(1):0}%</div><div class="kpi-sub">${sumNR.toLocaleString()} proactive decisions</div></div>
-      <div class="kpi"><div class="kpi-label">Agreed vs. against</div><div class="kpi-val">${agreePct}%</div><div class="kpi-sub">${sumAG} agreed · ${sumWA} against (${recT} recs)</div></div>
+      <div class="kpi ${!isTok ? 'highlight' : ''}">
+        <div class="kpi-label">Effective decisions</div>
+        <div class="kpi-val">${eff.toLocaleString()}</div>
+        <div class="kpi-sub">${raw ? (100 * eff / raw).toFixed(1) : 0}% of ${raw.toLocaleString()} inputs</div>
+      </div>
+      <div class="kpi ${isTok ? 'highlight' : ''}">
+        <div class="kpi-label">${state.metric === "tokens_cap" ? "Decision tokens (≤500)" : "Decision tokens"}</div>
+        <div class="kpi-val">${fmtCompact(activeTok)}</div>
+        <div class="kpi-sub">Med ${insights.medTok} · Avg ${avgTokPerDec} tok/dec · P90 ${insights.p90Tok}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Daily pace (active)</div>
+        <div class="kpi-val">${isTok ? fmtCompact(avgActTok) : avgActDec}<span class="kpi-unit">${isTok ? ' tok/d' : ' /day'}</span></div>
+        <div class="kpi-sub">${activeDays}d · Peak ${fmtMetricVal(peakVal, isTok)} (${peakDate ? fmtDate(peakDate) : "—"})</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Thought density</div>
+        <div class="kpi-val">${nonMicroPct}%</div>
+        <div class="kpi-sub">&gt;10 tok · Deep (&gt;150) = ${deepTokPct}% of tokens</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Agreed vs. against</div>
+        <div class="kpi-val">${agreePct}%</div>
+        <div class="kpi-sub">${sumAG} agreed · ${sumWA} against (${recT} recs)</div>
+      </div>
     </div>
 
-    <div class="panel"><div class="legend">${legendHtml}</div>${svg}</div>
+    <div class="panel">
+      <div class="chart-head">
+        <div class="legend">${legendHtml}</div>
+        <div class="chart-note">${chartNote}</div>
+      </div>
+      ${svg}
+    </div>
+
+    <div class="insights-grid">
+      <div class="insight-card">
+        <div class="section-title">
+          <span>Decision Depth & Thought Density</span>
+          <span class="section-sub">Top bar = % decisions · Bottom bar = % tokens</span>
+        </div>
+        ${tierHtml}
+        <div class="outcome-strip">${outcomeHtml}</div>
+      </div>
+
+      <div class="insight-card">
+        <div class="section-title">
+          <span>24-Hour Circadian Rhythm (${DATA.tz_name || "Local"})</span>
+          <span class="section-sub">${isTok ? "Tokens by hour" : "Decisions by hour"} · Purple = 22:00–04:00</span>
+        </div>
+        ${hrSvg}
+        <div class="mini-chips">
+          <span class="chip">Peak hour: <b>${String(insights.peakHour).padStart(2, "0")}:00</b> (${insights.byHour[insights.peakHour].count} dec)</span>
+          <span class="chip">Late-night (22–04): <b>${nightPct}%</b></span>
+          <span class="chip">Deepest hour: <b>${String(insights.deepestHour).padStart(2, "0")}:00</b> (${Math.round(insights.deepestAvg)} tok/dec)</span>
+        </div>
+      </div>
+
+      <div class="insight-card">
+        <div class="section-title">
+          <span>Weekly Rhythm & Input Channels</span>
+          <span class="section-sub">Weekday ${wkdayDays ? (wkdayCnt / wkdayDays).toFixed(1) : "0"}/d · Weekend ${wkndDays ? (wkndCnt / wkndDays).toFixed(1) : "0"}/d</span>
+        </div>
+        ${dowSvg}
+        <div>
+          <div style="font-size:11px;color:var(--sub);margin-bottom:5px;font-weight:500">Channel mix (${insights.totalEff.toLocaleString()} effective decisions)</div>
+          <div class="chan-bar">${chanBarHtml}</div>
+          <div class="chan-legend" style="margin-top:7px">${chanLegHtml}</div>
+        </div>
+      </div>
+
+      <div class="insight-card">
+        <div class="section-title">
+          <span>Streaks, Sessions & Writing Volume</span>
+          <span class="section-sub">Behavioral highlights in selected scope</span>
+        </div>
+        <div class="stat-tiles">
+          <div class="stat-tile">
+            <div class="stat-tile-lbl">Active streak</div>
+            <div class="stat-tile-val">${insights.bestStreak}d <span style="font-size:11.5px;font-weight:500;color:var(--sub)">best · ${insights.curStreak}d now</span></div>
+            <div class="stat-tile-sub">${insights.bestStart ? fmtDate(insights.bestStart) + " – " + fmtDate(insights.bestEnd) : "—"}</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-tile-lbl">Sessions & depth</div>
+            <div class="stat-tile-val">${insights.sessionCount.toLocaleString()} <span style="font-size:11.5px;font-weight:500;color:var(--sub)">sessions</span></div>
+            <div class="stat-tile-sub">Avg ${avgDecPerSess} dec · ${fmtCompact(avgTokPerSess)} tok/session</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-tile-lbl">Multi-agent synergy</div>
+            <div class="stat-tile-val">${insights.multiAgentDays} <span style="font-size:11.5px;font-weight:500;color:var(--sub)">days (${multiPct}%)</span></div>
+            <div class="stat-tile-sub">Used ≥2 coding agents on the same day</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-tile-lbl">Writing equivalent</div>
+            <div class="stat-tile-val">~${bookPages.toLocaleString()} <span style="font-size:11.5px;font-weight:500;color:var(--sub)">book pages</span></div>
+            <div class="stat-tile-sub">Deepest prompt: ${insights.maxPrompt.tokens.toLocaleString()} tok (${insights.maxPrompt.agent || "—"})</div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div class="panel">
-      <div class="section-title"><span>Per-Agent Breakdown</span><span style="font-size:11.5px;font-weight:400;color:var(--sub)">Includes Desktop, CLI, Popups, /goal & Side Chats</span></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Agent</th><th>Decisions</th><th>Raw</th><th>No Rec</th><th>Against</th><th>Agreed</th><th>Agree %</th><th>Days</th><th>Avg/d</th><th>Peak</th><th>Split</th></tr></thead>
+      <div class="section-title"><span>Per-Agent Breakdown</span><span class="section-sub">Includes Desktop, CLI, Popups, /goal & Side Chats</span></div>
+      <div class="table-wrap" style="margin-top:8px"><table>
+        <thead><tr><th>Agent</th><th>Decisions</th><th>Tokens</th><th>Avg tok</th><th>Med tok</th><th>No Rec</th><th>Against</th><th>Agreed</th><th>Agree %</th><th>Days</th><th>Avg/d</th><th>Peak</th><th>Split</th></tr></thead>
         <tbody>${tRows.join("")}</tbody>
       </table></div>
     </div>
 
     <div class="panel">
-      <div class="section-title"><span>Latest Effective Decisions</span><span style="font-size:11.5px;font-weight:400;color:var(--sub)">Auto-syncs every 90s</span></div>
-      <div class="recent-list">${recentHtml}</div>
+      <div class="section-title"><span>Latest Effective Decisions</span><span class="section-sub">Auto-syncs every 90s · Token badges highlight depth</span></div>
+      <div class="recent-list" style="margin-top:8px">${recentHtml}</div>
     </div>
   </div>`;
 
+  document.querySelectorAll("#metric-filter .seg-btn").forEach(b => b.onclick = () => { state.metric = b.dataset.metric; render(); });
+  document.querySelectorAll("#chart-filter .seg-btn").forEach(b => b.onclick = () => { state.chart = b.dataset.chart; render(); });
+  document.querySelectorAll("#mode-filter .seg-btn").forEach(b => b.onclick = () => { state.mode = b.dataset.mode; render(); });
   document.querySelectorAll("#agent-filter .seg-btn").forEach(b => b.onclick = () => { state.agent = b.dataset.agent; render(); });
   document.querySelectorAll("#range-filter .seg-btn").forEach(b => b.onclick = () => { state.range = b.dataset.range; render(); });
-  document.querySelectorAll("#mode-filter .seg-btn").forEach(b => b.onclick = () => { state.mode = b.dataset.mode; render(); });
 
   const tt = document.getElementById("tooltip");
+  const guide = document.getElementById("hover-guide");
   document.querySelectorAll(".bar-hit").forEach(el => {
     el.addEventListener("mousemove", e => {
-      const s = series[Number(el.dataset.idx)];
-      const aRows = DATA.agents.filter(a => (s.perAgent[a]||0)>0).map(a =>
-        `<div class="tt-row"><span><span class="dot" style="background:${AGENT_COLORS[a]};margin-right:5px"></span>${a}</span><span>${s.perAgent[a]}</span></div>`
+      const idx = Number(el.dataset.idx);
+      const s = series[idx];
+      if (guide) {
+        const gx = xAt(idx).toFixed(1);
+        guide.setAttribute("x1", gx); guide.setAttribute("x2", gx); guide.setAttribute("opacity", "0.5");
+      }
+      const aRows = DATA.agents.filter(a => (s.perAgent[a] || 0) > 0).map(a =>
+        `<div class="tt-row"><span><span class="dot" style="background:${AGENT_COLORS[a]};margin-right:5px"></span>${a}</span><span>${isTok ? s.perAgent[a].toLocaleString() + ' tok' : s.perAgent[a]}</span></div>`
       ).join("");
-      tt.innerHTML = `<div class="tt-date">${s.d} · ${s.tot} decisions</div>
-        <div class="tt-row"><span>No recommendation</span><span>${s.nr}</span></div>
-        <div class="tt-row"><span>Went against</span><span>${s.wa}</span></div>
-        <div class="tt-row"><span>Agreed</span><span>${s.ag}</span></div>
-        <div class="tt-row" style="opacity:0.7"><span>Skipped</span><span>${s.sk}</span></div>
+      const maRow = state.chart === "smoothed"
+        ? `<div class="tt-row"><span>${smoothWin}d smoothed</span><span>${isTok ? Math.round(smoothTot[idx]).toLocaleString() + ' tok' : smoothTot[idx].toFixed(1)}</span></div>`
+        : "";
+      tt.innerHTML = `<div class="tt-date">${s.d}</div>
+        <div class="tt-row"><span>Decisions</span><span><b>${s.cntTot}</b></span></div>
+        <div class="tt-row"><span>Decision tokens</span><span><b>${s.tokTot.toLocaleString()}</b></span></div>
+        ${s.tokTot !== s.capTot ? `<div class="tt-row" style="opacity:0.8"><span>Tokens (≤500 cap)</span><span>${s.capTot.toLocaleString()}</span></div>` : ""}
+        <div class="tt-row" style="opacity:0.8"><span>Avg tok / dec</span><span>${s.cntTot ? Math.round(s.tokTot / s.cntTot) : 0}</span></div>
+        ${maRow}
+        <div class="tt-div"></div>
+        <div class="tt-row"><span>No rec</span><span>${isTok ? s.nr.toLocaleString() : s.nr}</span></div>
+        <div class="tt-row"><span>Went against</span><span>${isTok ? s.wa.toLocaleString() : s.wa}</span></div>
+        <div class="tt-row"><span>Agreed</span><span>${isTok ? s.ag.toLocaleString() : s.ag}</span></div>
         ${aRows ? '<div class="tt-div"></div>' + aRows : ''}`;
       tt.style.display = "block";
-      tt.style.left = Math.min(window.innerWidth - 210, e.clientX + 14) + "px";
-      tt.style.top = Math.max(8, e.clientY - 115) + "px";
+      tt.style.left = Math.min(window.innerWidth - 225, e.clientX + 14) + "px";
+      tt.style.top = Math.max(8, e.clientY - 135) + "px";
+    });
+    el.addEventListener("mouseleave", () => {
+      tt.style.display = "none";
+      if (guide) guide.setAttribute("opacity", "0");
+    });
+  });
+
+  document.querySelectorAll(".hr-hit").forEach(el => {
+    el.addEventListener("mousemove", e => {
+      const h = Number(el.dataset.hr);
+      const b = insights.byHour[h];
+      tt.innerHTML = `<div class="tt-date">${String(h).padStart(2, "0")}:00 – ${String((h + 1) % 24).padStart(2, "0")}:00</div>
+        <div class="tt-row"><span>Decisions</span><span>${b.count.toLocaleString()}</span></div>
+        <div class="tt-row"><span>Tokens</span><span>${b.tokens.toLocaleString()}</span></div>
+        <div class="tt-row"><span>Avg tok/dec</span><span>${b.count ? Math.round(b.tokens / b.count) : 0}</span></div>`;
+      tt.style.display = "block";
+      tt.style.left = Math.min(window.innerWidth - 210, e.clientX + 12) + "px";
+      tt.style.top = Math.max(8, e.clientY - 85) + "px";
+    });
+    el.addEventListener("mouseleave", () => tt.style.display = "none");
+  });
+
+  document.querySelectorAll(".dow-hit").forEach(el => {
+    el.addEventListener("mousemove", e => {
+      const i = Number(el.dataset.dow);
+      const b = insights.byDow[i];
+      const ad = b.activeDays.size;
+      tt.innerHTML = `<div class="tt-date">${DOW_LABELS[i]} (${ad} active days)</div>
+        <div class="tt-row"><span>Decisions</span><span>${b.count.toLocaleString()} (${ad ? (b.count / ad).toFixed(1) : 0}/d)</span></div>
+        <div class="tt-row"><span>Tokens</span><span>${b.tokens.toLocaleString()}</span></div>
+        <div class="tt-row"><span>Avg tok/dec</span><span>${b.count ? Math.round(b.tokens / b.count) : 0}</span></div>`;
+      tt.style.display = "block";
+      tt.style.left = Math.min(window.innerWidth - 210, e.clientX + 12) + "px";
+      tt.style.top = Math.max(8, e.clientY - 85) + "px";
     });
     el.addEventListener("mouseleave", () => tt.style.display = "none");
   });
