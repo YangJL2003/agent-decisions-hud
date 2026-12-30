@@ -1788,12 +1788,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "Not found", "text/plain")
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main():
     global CACHED_STATS
     CACHED_STATS = build_stats(load_cached_records_fast())
     threading.Thread(target=do_refresh, daemon=True).start()
     threading.Thread(target=background_loop, daemon=True).start()
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    httpd = ReusableThreadingHTTPServer((HOST, PORT), Handler)
     print(f"AgentDecisionsHUD listening on http://{HOST}:{PORT}", flush=True)
     httpd.serve_forever()
 

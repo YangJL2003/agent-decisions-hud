@@ -5,11 +5,14 @@ echo "==> Stopping Agent Decisions HUD..."
 pkill -f "AgentDecisionsHUD.app/Contents/MacOS/AgentDecisionsHUD" 2>/dev/null || true
 pkill -f "AgentDecisionsHUD.app/Contents/Resources/server.py" 2>/dev/null || true
 
-PLIST="$HOME/Library/LaunchAgents/io.agentdecisions.hud.plist"
-if [[ -f "$PLIST" ]]; then
-  launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
-  rm -f "$PLIST"
-fi
+for PLIST in \
+  "$HOME/Library/LaunchAgents/io.agentdecisions.hud.server.plist" \
+  "$HOME/Library/LaunchAgents/io.agentdecisions.hud.plist"; do
+  if [[ -f "$PLIST" ]]; then
+    launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+    rm -f "$PLIST"
+  fi
+done
 
 rm -rf "/Applications/AgentDecisionsHUD.app" "$HOME/Applications/AgentDecisionsHUD.app"
 

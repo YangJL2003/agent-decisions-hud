@@ -99,9 +99,9 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>1.2.1</string>
+    <string>1.2.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.1</string>
+    <string>1.2.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -128,11 +128,56 @@ rm -rf "$TARGET_APP"
 mv "$STAGE_APP" "$TARGET_APP"
 rm -rf "$STAGE_DIR"
 
+# Install persistent localhost LaunchAgent so http://127.0.0.1:8790 stays up across reboots & even when HUD is closed
+if [[ "${NO_DAEMON:-0}" != "1" ]]; then
+  PYTHON_BIN="$(command -v python3)"
+  LA_DIR="$HOME/Library/LaunchAgents"
+  DATA_DIR="$HOME/Library/Application Support/AgentDecisionsHUD"
+  SERVER_PLIST="$LA_DIR/io.agentdecisions.hud.server.plist"
+  mkdir -p "$LA_DIR" "$DATA_DIR"
+  launchctl bootout "gui/$(id -u)" "$SERVER_PLIST" 2>/dev/null || true
+  pkill -f "AgentDecisionsHUD.app/Contents/Resources/server.py" 2>/dev/null || true
+  cat > "$SERVER_PLIST" <<DAEMON_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.agentdecisions.hud.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${PYTHON_BIN}</string>
+        <string>${TARGET_APP}/Contents/Resources/server.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>AGENT_HUD_PORT</key>
+        <string>8790</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>${DATA_DIR}/server.log</string>
+    <key>StandardErrorPath</key>
+    <string>${DATA_DIR}/server.err.log</string>
+</dict>
+</plist>
+DAEMON_PLIST
+  info "Registering persistent background service (launchd: io.agentdecisions.hud.server)..."
+  launchctl bootstrap "gui/$(id -u)" "$SERVER_PLIST" 2>/dev/null || launchctl load -w "$SERVER_PLIST" 2>/dev/null || true
+fi
+
 bold ""
 bold "✓ Installed: $TARGET_APP"
-echo "  • Dashboard URL : http://127.0.0.1:8790"
-echo "  • Menu Bar      : Look for '◆ <today>' at the top-right menu bar"
-echo "  • Launch at Login: Toggle inside the menu bar dropdown"
+echo "  • Dashboard URL : http://127.0.0.1:8790 (persistent launchd service: auto-starts on login & auto-restarts)"
+echo "  • Menu Bar      : Look for '◆ <today> · <tokens>' at the top-right menu bar"
+echo "  • Launch at Login: Toggle the Floating HUD auto-launch inside the menu bar dropdown"
 echo "  • 100% Local    : Zero uploads, zero API keys; cache lives in ~/Library/Application Support/AgentDecisionsHUD/"
 echo ""
 
