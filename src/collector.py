@@ -251,6 +251,22 @@ def _file_sig(path):
         return None
 
 
+def open_sqlite_ro(path):
+    """Open a SQLite DB read-only safely, handling WAL-mode DBs with or without -wal/-shm files."""
+    has_wal = os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") > 0
+    if has_wal:
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return con
+        except sqlite3.OperationalError:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=2.0)
+
+
 def _parse_claude_file(f):
     sig = _file_sig(f)
     cache_key = ("cc", f)
@@ -507,8 +523,8 @@ def collect_codex():
         else:
             db_recs = []
             try:
-                con_s = sqlite3.connect(f"file:{cx_db}?mode=ro", uri=True)
-                con_h = sqlite3.connect(f"file:{th_db}?mode=ro", uri=True)
+                con_s = open_sqlite_ro(cx_db)
+                con_h = open_sqlite_ro(th_db)
 
                 keep_tids = set()
                 known_tids = set()
@@ -771,7 +787,7 @@ def parse_agy_transcript(filepath, agent_name, seen_keys, default_kind="message"
 def parse_agy_db_fallback(db_path, agent_name, cid, seen_keys):
     out = []
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        con = open_sqlite_ro(db_path)
         try:
             if con.execute("SELECT COUNT(*) FROM parent_references").fetchone()[0] > 0:
                 con.close()
@@ -825,7 +841,7 @@ def collect_antigravity():
     parents = {}
     if os.path.exists(agy_db):
         try:
-            con = sqlite3.connect(f"file:{agy_db}?mode=ro&immutable=1", uri=True)
+            con = open_sqlite_ro(agy_db)
             parents = dict(con.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall())
             sum_meta = {r[0]: (r[1], r[2]) for r in con.execute("SELECT conversation_id, parent_conversation_id, agent_name FROM conversation_summaries").fetchall()}
             con.close()
@@ -862,7 +878,7 @@ def collect_orca():
     orca_db = os.path.expanduser("~/Library/Application Support/orca/agent-session-domain.db")
     if os.path.exists(orca_db):
         try:
-            con = sqlite3.connect(f"file:{orca_db}?mode=ro", uri=True)
+            con = open_sqlite_ro(orca_db)
             for (sid, rec_j) in con.execute("SELECT session_id, record_json FROM agent_session_records"):
                 try:
                     rec = json.loads(rec_j)
@@ -976,7 +992,12 @@ def refresh_records():
                 if isinstance(r.get("id"), int) and r["id"] > max_id:
                     max_id = r["id"]
 
-    fresh = collect_claude_code() + collect_codex() + collect_antigravity() + collect_orca()
+    fresh = []
+    for fn in (collect_claude_code, collect_codex, collect_antigravity, collect_orca):
+        try:
+            fresh.extend(fn())
+        except Exception:
+            pass
     added = 0
     updated = 0
     for r in fresh:

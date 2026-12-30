@@ -28,6 +28,7 @@ LABELS = ["no_rec", "went_against", "agreed", "skip"]
 TOKEN_CAP = 500
 
 STATE_LOCK = threading.Lock()
+REFRESH_LOCK = threading.Lock()
 CACHED_STATS = None
 
 
@@ -181,12 +182,13 @@ def load_cached_records_fast():
 
 def do_refresh():
     global CACHED_STATS
-    recs, added = collector.refresh_records()
-    stats = build_stats(recs)
-    stats["newly_added"] = added
-    with STATE_LOCK:
-        CACHED_STATS = stats
-    return stats
+    with REFRESH_LOCK:
+        recs, added = collector.refresh_records()
+        stats = build_stats(recs)
+        stats["newly_added"] = added
+        with STATE_LOCK:
+            CACHED_STATS = stats
+        return stats
 
 
 def background_loop():
@@ -194,8 +196,8 @@ def background_loop():
         time.sleep(90)
         try:
             do_refresh()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[AgentDecisionsHUD] background refresh error: {exc}", file=sys.stderr, flush=True)
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
